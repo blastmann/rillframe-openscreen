@@ -53,6 +53,7 @@ openscreen_source_set("certificate_boringssl") {
   # use [ "*" ] here to prevent accidental usage of boringssl in Chromium.
   visibility += [
     "../..:openscreen_unittests",
+    "../sender:rillframe_cast_auth",
     "../standalone_receiver:cast_receiver",
     "../standalone_sender:*",
     "../test:*",

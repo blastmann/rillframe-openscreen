@@ -6,6 +6,13 @@ import("../../gni/openscreen.gni")
 
 visibility = [ "./*" ]
 
+declare_args() {
+  enable_rillframe_cast_auth_abi = false
+}
+
+build_rillframe_cast_auth_abi =
+    is_linux && !build_with_chromium && enable_rillframe_cast_auth_abi
+
 openscreen_source_set("channel") {
   # Used in //components/media_router/common/providers/cast/channel in Chromium.
   visibility += [ "*" ]
@@ -133,4 +140,36 @@ openscreen_source_set("rillframe_cast_auth_test_objects") {
     "../../util",
     "../../third_party/googletest:gtest",
   ]
+  if (build_rillframe_cast_auth_abi) {
+    defines = [ "RILLFRAME_TEST_C_ABI" ]
+    deps += [ ":rillframe_cast_auth_abi_objects" ]
+  }
+}
+
+# Isolated Linux proof of concept. No network lifecycle is exposed by this ABI.
+if (build_rillframe_cast_auth_abi) {
+  openscreen_source_set("rillframe_cast_auth_abi_objects") {
+    public = [
+      "c_abi/rillframe_cast_auth.h",
+      "c_abi/rillframe_cast_auth_internal.h",
+    ]
+    sources = [ "c_abi/rillframe_cast_auth.cc" ]
+    deps = [
+      ":channel",
+      "../common/channel/proto:channel_proto",
+      "../../platform",
+    ]
+  }
+
+  shared_library("rillframe_cast_auth") {
+    deps = [
+      ":rillframe_cast_auth_abi_objects",
+      "../common:certificate_boringssl",
+    ]
+    inputs = [ "c_abi/rillframe_cast_auth.map" ]
+    ldflags = [
+      "-Wl,--version-script=" + rebase_path(inputs[0], root_build_dir),
+      "-Wl,-z,defs",
+    ]
+  }
 }

@@ -1,0 +1,9 @@
+RILLFRAME_CAST_AUTH_1 {
+  global:
+    rillframe_cast_auth_abi_version;
+    rillframe_cast_auth_begin;
+    rillframe_cast_auth_verify;
+    rillframe_cast_auth_free;
+  local:
+    *;
+};

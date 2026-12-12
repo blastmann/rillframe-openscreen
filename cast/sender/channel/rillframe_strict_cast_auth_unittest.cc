@@ -8,6 +8,16 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
+#if defined(RILLFRAME_TEST_C_ABI)
+#include <openssl/x509v3.h>
+
+#include <array>
+#include <barrier>
+#include <thread>
+
+#include "cast/sender/c_abi/rillframe_cast_auth_internal.h"
+#endif
+
 #include <chrono>
 #include <memory>
 #include <string>
@@ -198,17 +208,20 @@ class StrictCastAuthTest : public ::testing::Test {
       const std::string& nonce,
       const X509& signed_tls_peer,
       const proto::CrlBundle& crl,
-      proto::HashAlgorithm algorithm = proto::SHA256) const {
+      proto::HashAlgorithm algorithm = proto::SHA256,
+      const Certificate* chosen_device = nullptr) const {
+    const Certificate& device = chosen_device ? *chosen_device
+                                               : credentials->device;
     proto::AuthResponse response;
     response.set_sender_nonce(nonce);
     response.set_hash_algorithm(algorithm);
     response.set_signature_algorithm(proto::RSASSA_PKCS1v15);
     response.set_client_auth_certificate(
-        ByteViewToString(CertificateDer(*credentials->device.cert)));
+        ByteViewToString(CertificateDer(*device.cert)));
     OSP_CHECK(crl.SerializeToString(response.mutable_crl()));
     const std::string signed_data =
         nonce + ByteViewToString(CertificateDer(signed_tls_peer));
-    response.set_signature(Sign(signed_data, *credentials->device.key,
+    response.set_signature(Sign(signed_data, *device.key,
                                 algorithm == proto::SHA1 ? EVP_sha1()
                                                          : EVP_sha256()));
     return response;
@@ -437,6 +450,147 @@ TEST_F(StrictCastAuthTest, RejectsMixedChallengeAndReply) {
   ASSERT_FALSE(result);
   EXPECT_EQ(result.error().code(), Error::Code::kCastV2InvalidMessage);
 }
+
+#if defined(RILLFRAME_TEST_C_ABI)
+
+class CastAuthAbiTest : public StrictCastAuthTest {
+ protected:
+  struct Attempt {
+    std::array<uint8_t, RILLFRAME_CAST_AUTH_NONCE_BYTES> nonce;
+    std::unique_ptr<rillframe_cast_auth_context,
+                    decltype(&rillframe_cast_auth_free)>
+        context{nullptr, &rillframe_cast_auth_free};
+  };
+
+  Attempt Open(const Certificate& tls_peer, bool built_in_roots = false) {
+    auto peer = CompleteTlsAndGetPeer(tls_peer);
+    auto der = peer->SerializeToDER(0);
+    OSP_CHECK(der);
+    Attempt attempt{};
+    rillframe_cast_auth_context* raw = nullptr;
+    if (built_in_roots) {
+      OSP_CHECK_EQ(
+          rillframe_cast_auth_begin(der.value().data(), der.value().size(),
+                                    attempt.nonce.data(), attempt.nonce.size(),
+                                    &raw),
+          RILLFRAME_CAST_AUTH_OK);
+    } else {
+      OSP_CHECK_EQ(BeginCastAuth(
+                       der.value(), attempt.nonce,
+                       TrustStore::CreateInstanceForTest(
+                           CertificateDer(*credentials->device_root.cert)),
+                       TrustStore::CreateInstanceForTest(
+                           CertificateDer(*credentials->crl_root.cert)),
+                       &raw),
+                   RILLFRAME_CAST_AUTH_OK);
+    }
+    attempt.context.reset(raw);
+    return attempt;
+  }
+
+  proto::AuthResponse ReplyForAttempt(const Attempt& attempt,
+                                      const X509& signed_peer,
+                                      const Certificate* chosen_device = nullptr) {
+    return ReplyFor(ByteViewToString(attempt.nonce), signed_peer, ValidCrl(),
+                    proto::SHA256, chosen_device);
+  }
+
+  rillframe_cast_auth_status VerifyReply(const Attempt& attempt,
+                                         const proto::AuthResponse& response,
+                                         rillframe_cast_auth_policy* policy) {
+    std::string body = Envelope(response).SerializeAsString();
+    return rillframe_cast_auth_verify(
+        attempt.context.get(), reinterpret_cast<const uint8_t*>(body.data()),
+        body.size(), policy);
+  }
+};
+
+TEST_F(CastAuthAbiTest, AcceptsProofAndRejectsReuseThroughOpaqueHandle) {
+  Attempt attempt = Open(credentials->peer);
+  auto response = ReplyForAttempt(attempt, *credentials->peer.cert);
+  rillframe_cast_auth_policy policy = RILLFRAME_CAST_AUTH_POLICY_NONE;
+  EXPECT_EQ(VerifyReply(attempt, response, &policy), RILLFRAME_CAST_AUTH_OK);
+  EXPECT_EQ(policy, RILLFRAME_CAST_AUTH_POLICY_UNRESTRICTED);
+  EXPECT_EQ(VerifyReply(attempt, response, &policy),
+            RILLFRAME_CAST_AUTH_ALREADY_USED);
+  EXPECT_EQ(policy, RILLFRAME_CAST_AUTH_POLICY_NONE);
+}
+
+TEST_F(CastAuthAbiTest, PreservesTheAudioOnlyCertificatePolicy) {
+  Certificate device = MakeCertificate("Audio-only device", credentials->now - 1h,
+                                       false, &credentials->device_root);
+  bssl::UniquePtr<POLICYINFO> audio_only(POLICYINFO_new());
+  bssl::UniquePtr<CERTIFICATEPOLICIES> policies(CERTIFICATEPOLICIES_new());
+  ASSERT_TRUE(audio_only && policies);
+  ASN1_OBJECT_free(audio_only->policyid);
+  audio_only->policyid = OBJ_txt2obj("1.3.6.1.4.1.11129.2.5.2", 1);
+  ASSERT_TRUE(audio_only->policyid);
+  ASSERT_TRUE(sk_POLICYINFO_push(policies.get(), audio_only.get()));
+  audio_only.release();
+  ASSERT_EQ(X509_add1_ext_i2d(device.cert.get(), NID_certificate_policies,
+                              policies.get(), 0, 0),
+            1);
+  ASSERT_GT(X509_sign(device.cert.get(), credentials->device_root.key.get(),
+                      EVP_sha256()),
+            0);
+  Attempt attempt = Open(credentials->peer);
+  auto response = ReplyForAttempt(attempt, *credentials->peer.cert, &device);
+  rillframe_cast_auth_policy policy = RILLFRAME_CAST_AUTH_POLICY_NONE;
+  EXPECT_EQ(VerifyReply(attempt, response, &policy), RILLFRAME_CAST_AUTH_OK);
+  EXPECT_EQ(policy, RILLFRAME_CAST_AUTH_POLICY_AUDIO_ONLY);
+}
+
+TEST_F(CastAuthAbiTest, TheExportedEntryUsesBuiltInRoots) {
+  Attempt attempt = Open(credentials->peer, /*built_in_roots=*/true);
+  auto response = ReplyForAttempt(attempt, *credentials->peer.cert);
+  rillframe_cast_auth_policy policy = RILLFRAME_CAST_AUTH_POLICY_UNRESTRICTED;
+  EXPECT_EQ(VerifyReply(attempt, response, &policy), RILLFRAME_CAST_AUTH_CRL);
+  EXPECT_EQ(policy, RILLFRAME_CAST_AUTH_POLICY_NONE);
+}
+
+TEST_F(CastAuthAbiTest, RejectsProofForAnotherStoredTlsPeer) {
+  Attempt attempt = Open(credentials->OtherPeer());
+  auto response = ReplyForAttempt(attempt, *credentials->peer.cert);
+  rillframe_cast_auth_policy policy = RILLFRAME_CAST_AUTH_POLICY_UNRESTRICTED;
+  EXPECT_EQ(VerifyReply(attempt, response, &policy),
+            RILLFRAME_CAST_AUTH_SIGNATURE);
+  EXPECT_EQ(policy, RILLFRAME_CAST_AUTH_POLICY_NONE);
+}
+
+TEST_F(CastAuthAbiTest, CapsIntermediateCountBeforeCertificatePathSearch) {
+  Attempt attempt = Open(credentials->peer);
+  auto response = ReplyForAttempt(attempt, *credentials->peer.cert);
+  for (size_t i = 0; i <= RILLFRAME_CAST_AUTH_MAX_INTERMEDIATES; ++i) {
+    response.add_intermediate_certificate(response.client_auth_certificate());
+  }
+  rillframe_cast_auth_policy policy = RILLFRAME_CAST_AUTH_POLICY_UNRESTRICTED;
+  EXPECT_EQ(VerifyReply(attempt, response, &policy),
+            RILLFRAME_CAST_AUTH_SIZE_LIMIT);
+  EXPECT_EQ(policy, RILLFRAME_CAST_AUTH_POLICY_NONE);
+}
+
+TEST_F(CastAuthAbiTest, ConcurrentCallsConsumeExactlyOneAttempt) {
+  Attempt attempt = Open(credentials->peer);
+  auto response = ReplyForAttempt(attempt, *credentials->peer.cert);
+  std::array<rillframe_cast_auth_status, 2> status;
+  std::array<rillframe_cast_auth_policy, 2> policy;
+  std::barrier start{2};
+  auto verify = [&](size_t index) {
+    start.arrive_and_wait();
+    status[index] = VerifyReply(attempt, response, &policy[index]);
+  };
+  std::thread first(verify, 0);
+  verify(1);
+  first.join();
+
+  const size_t winner = status[0] == RILLFRAME_CAST_AUTH_OK ? 0 : 1;
+  EXPECT_EQ(status[winner], RILLFRAME_CAST_AUTH_OK);
+  EXPECT_EQ(status[1 - winner], RILLFRAME_CAST_AUTH_ALREADY_USED);
+  EXPECT_EQ(policy[winner], RILLFRAME_CAST_AUTH_POLICY_UNRESTRICTED);
+  EXPECT_EQ(policy[1 - winner], RILLFRAME_CAST_AUTH_POLICY_NONE);
+}
+
+#endif  // defined(RILLFRAME_TEST_C_ABI)
 
 }  // namespace
 }  // namespace openscreen::cast
