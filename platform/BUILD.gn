@@ -86,6 +86,7 @@ openscreen_source_set("api") {
 
 declare_args() {
   use_perfetto = !build_with_chromium
+  rillframe_auth_only = false
 }
 
 config("standalone_config") {
@@ -183,7 +184,7 @@ if (!is_ios) {
         "impl/udp_socket_reader_posix.cc",
         "impl/udp_socket_reader_posix.h",
       ]
-      if (!build_with_chromium) {
+      if (!build_with_chromium && !rillframe_auth_only) {
         sources += [
           "impl/quiche_web_transport_client.cc",
           "impl/quiche_web_transport_client.h",

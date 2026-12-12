@@ -112,3 +112,20 @@ openscreen_source_set("unittests") {
     "../common/certificate/proto:certificate_unittest_proto",
   ]
 }
+
+
+# Isolated verifier experiment: compile upstream auth tests without the aggregate
+# discovery, media streaming, or Open Screen Protocol test targets.
+openscreen_source_set("rillframe_cast_auth_test_objects") {
+  testonly = true
+  visibility += [ "../..:openscreen_unittests" ]
+  public = []
+  sources = [ "channel/cast_auth_util_unittest.cc" ]
+  deps = [
+    ":channel",
+    "../common:test_helpers",
+    "../common/certificate/proto:certificate_unittest_proto",
+    "../../platform:test",
+    "../../third_party/googletest:gtest",
+  ]
+}

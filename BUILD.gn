@@ -130,7 +130,7 @@ if (!build_with_chromium) {
   openscreen_executable("openscreen_unittests") {
     testonly = true
     deps = [
-      ":openscreen_unittests_all",
+      "cast/sender:rillframe_cast_auth_test_objects",
       "cast/common:certificate_boringssl",
       "test:test_main",
     ]
