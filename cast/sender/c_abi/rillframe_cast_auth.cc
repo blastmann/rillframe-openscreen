@@ -116,8 +116,12 @@ rillframe_cast_auth_status BeginCastAuth(
 
 }  // namespace openscreen::cast
 
-// The ELF version map limits the DSO to these C entry points.
+// Export only the C ABI entry points on both platforms.
+#ifdef _WIN32
+#define RILLFRAME_EXPORT __declspec(dllexport)
+#else
 #define RILLFRAME_EXPORT __attribute__((visibility("default")))
+#endif
 
 extern "C" RILLFRAME_EXPORT uint32_t rillframe_cast_auth_abi_version(void) {
   return RILLFRAME_CAST_AUTH_ABI_1;
