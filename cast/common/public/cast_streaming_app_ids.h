@@ -1,0 +1,65 @@
+// Copyright 2021 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#ifndef CAST_COMMON_PUBLIC_CAST_STREAMING_APP_IDS_H_
+#define CAST_COMMON_PUBLIC_CAST_STREAMING_APP_IDS_H_
+
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace openscreen::cast {
+
+// Returns true only if `app_id` matches the Cast application ID for the
+// corresponding Chromium Cast Streaming receiver application.
+bool IsCastStreamingAppId(std::string_view app_id);
+bool IsCastStreamingAudioVideoAppId(std::string_view app_id);
+bool IsCastStreamingAudioOnlyAppId(std::string_view app_id);
+
+// Returns true only if `app_id` matches any Cast Streaming app ID.
+bool IsCastStreamingReceiverAppId(std::string_view app_id);
+
+// Returns all app IDs for Cast Streaming receivers.
+std::vector<std::string> GetCastStreamingAppIds();
+
+// Returns the app ID for for the default audio and video streaming receiver.
+constexpr const char* GetCastStreamingAudioVideoAppId() {
+  return "0F5096E8";
+}
+
+// Returns the app ID for the for the default audio-only streaming receiver.
+constexpr const char* GetCastStreamingAudioOnlyAppId() {
+  return "85CDB22F";
+}
+
+// Returns the app ID for for the Android audio and video streaming receiver.
+constexpr const char* GetAndroidMirroringAudioVideoAppId() {
+  return "674A0243";
+}
+
+// Returns the second app ID for the Android audio and video streaming receiver.
+constexpr const char* GetAndroidMirroringAudioVideoAppId2() {
+  return "015B5861";
+}
+
+// Returns the app ID for for the Android audio-only streaming receiver.
+constexpr const char* GetAndroidMirroringAudioOnlyAppId() {
+  return "8E6C866D";
+}
+
+// Returns the app ID for the audio and video streaming receiver used by Android
+// apps.
+constexpr const char* GetAndroidAppStreamingAudioVideoAppId() {
+  return "96084372";
+}
+
+// Returns the app ID for the audio and video streaming receiver used by iOS
+// apps.
+constexpr const char* GetIosAppStreamingAudioVideoAppId() {
+  return "BFD92C23";
+}
+
+}  // namespace openscreen::cast
+
+#endif  // CAST_COMMON_PUBLIC_CAST_STREAMING_APP_IDS_H_

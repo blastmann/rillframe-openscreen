@@ -1,0 +1,13 @@
+Name: googletest
+Short Name: googletest
+URL: https://github.com/google/googletest
+Version: N/A
+Revision: 29c6d63146d587e062217a5dfbbbaaedfab04f9e
+Update Mechanism: Autoroll
+License: BSD-3-Clause
+License File: src/LICENSE
+Security Critical: no
+Shipped: no
+
+Description:
+Google's framework for writing C++ tests on a variety of platforms.

@@ -1,0 +1,90 @@
+# Copyright 2019 The Chromium Authors
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+import("//build_overrides/build.gni")
+import("../gni/openscreen.gni")
+
+visibility = [ "./*" ]
+
+openscreen_source_set("public") {
+  visibility += [ "*" ]
+
+  public = [
+    "common/config.h",
+    "common/reporting_client.h",
+    "dnssd/public/dns_sd_instance.h",
+    "dnssd/public/dns_sd_instance_endpoint.h",
+    "dnssd/public/dns_sd_publisher.h",
+    "dnssd/public/dns_sd_querier.h",
+    "dnssd/public/dns_sd_service.h",
+    "dnssd/public/dns_sd_txt_record.h",
+    "mdns/public/mdns_constants.h",
+    "public/dns_sd_service_factory.h",
+    "public/dns_sd_service_publisher.h",
+    "public/dns_sd_service_watcher.h",
+  ]
+
+  sources = [
+    "dnssd/public/dns_sd_instance.cc",
+    "dnssd/public/dns_sd_instance_endpoint.cc",
+    "dnssd/public/dns_sd_txt_record.cc",
+  ]
+  public_deps = [ "../platform" ]
+  deps = [ "../util" ]
+}
+
+openscreen_source_set("dnssd") {
+  visibility += [
+    "..:gn_all",
+    "../cast/common:discovery_e2e_test",
+    "../cast/standalone_receiver:*",
+    "../cast/standalone_sender:*",
+    "../osp/impl",
+  ]
+  public = [ "dnssd/impl/service_dispatcher.h" ]
+  sources = [
+    "dnssd/impl/service_dispatcher.cc",
+    "dnssd/impl/service_dispatcher.h",
+  ]
+
+  public_deps = [ ":public" ]
+  deps = [
+    "../platform",
+    "../util",
+  ]
+}
+
+openscreen_source_set("testing") {
+  testonly = true
+  visibility += [ ":unittests" ]
+  public = [ "common/testing/mock_reporting_client.h" ]
+  sources = []
+  deps = [
+    ":public",
+    "../third_party/googletest:gmock",
+    "../third_party/googletest:gtest",
+  ]
+}
+
+openscreen_source_set("unittests") {
+  testonly = true
+  visibility += [ "..:openscreen_unittests_all" ]
+  public = []
+  sources = [
+    "dnssd/public/dns_sd_instance_endpoint_unittest.cc",
+    "dnssd/public/dns_sd_instance_unittest.cc",
+    "dnssd/public/dns_sd_txt_record_unittest.cc",
+    "public/dns_sd_service_watcher_unittest.cc",
+  ]
+
+  deps = [
+    ":dnssd",
+    ":public",
+    ":testing",
+    "../platform:test",
+    "../third_party/googletest:gmock",
+    "../third_party/googletest:gtest",
+    "../util",
+  ]
+}

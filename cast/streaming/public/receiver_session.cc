@@ -1,0 +1,759 @@
+// Copyright 2019 The Chromium Authors
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include "cast/streaming/public/receiver_session.h"
+
+#include <algorithm>
+#include <chrono>
+#include <optional>
+#include <string>
+#include <utility>
+#include <variant>
+
+#include "cast/common/channel/message_util.h"
+#include "cast/common/public/message_port.h"
+#include "cast/streaming/impl/message_constants.h"
+#include "cast/streaming/impl/receiver_impl.h"
+#include "cast/streaming/message_fields.h"
+#include "cast/streaming/public/answer_messages.h"
+#include "cast/streaming/public/capture_recommendations.h"
+#include "cast/streaming/public/constants.h"
+#include "cast/streaming/public/environment.h"
+#include "cast/streaming/public/offer_messages.h"
+#include "cast/streaming/public/receiver.h"
+#include "cast/streaming/resolution.h"
+#include "cast/streaming/sender_message.h"
+#include "util/json/json_helpers.h"
+#include "util/osp_logging.h"
+#include "util/std_util.h"
+
+namespace openscreen::cast {
+namespace {
+
+template <typename Stream, typename Codec>
+std::unique_ptr<Stream> SelectStream(
+    const std::vector<Codec>& preferred_codecs,
+    ReceiverSession::Client& client,
+    const std::vector<Stream>& offered_streams) {
+  for (auto codec : preferred_codecs) {
+    for (const Stream& offered_stream : offered_streams) {
+      if (offered_stream.codec == codec &&
+          (offered_stream.stream.codec_parameter.empty() ||
+           client.SupportsCodecParameter(
+               offered_stream.stream.codec_parameter))) {
+        OSP_VLOG << "Selected " << CodecToString(codec)
+                 << " as codec for streaming";
+        return std::make_unique<Stream>(offered_stream);
+      }
+    }
+  }
+  return nullptr;
+}
+
+// Returns the resolution to configure the video decoder for: the largest
+// offered resolution that fits in `limit`, or `limit` itself when none fits or
+// none was offered. A sender that follows our ANSWER never sends more than
+// `limit`.
+Resolution SelectDecodeResolution(const std::vector<Resolution>& offered,
+                                  const Resolution& limit) {
+  const Resolution* best = nullptr;
+  for (const Resolution& candidate : offered) {
+    if (!limit.IsSupersetOf(candidate)) {
+      continue;
+    }
+    if (!best ||
+        (candidate.width * candidate.height) > (best->width * best->height)) {
+      best = &candidate;
+    }
+  }
+  return best ? *best : limit;
+}
+
+MediaCapability ToCapability(AudioCodec codec) {
+  switch (codec) {
+    case AudioCodec::kAac:
+      return MediaCapability::kAac;
+    case AudioCodec::kOpus:
+      return MediaCapability::kOpus;
+    default:
+      OSP_DLOG_FATAL << "Invalid audio codec: " << static_cast<int>(codec);
+      OSP_NOTREACHED();
+  }
+}
+
+MediaCapability ToCapability(VideoCodec codec) {
+  switch (codec) {
+    case VideoCodec::kVp8:
+      return MediaCapability::kVp8;
+    case VideoCodec::kVp9:
+      return MediaCapability::kVp9;
+    case VideoCodec::kH264:
+      return MediaCapability::kH264;
+    case VideoCodec::kHevc:
+      return MediaCapability::kHevc;
+    case VideoCodec::kAv1:
+      return MediaCapability::kAv1;
+    default:
+      OSP_DLOG_FATAL << "Invalid video codec: " << static_cast<int>(codec);
+      OSP_NOTREACHED();
+  }
+}
+
+void MaybeSetDscp(AudioStream* audio, VideoStream* video, Environment& env) {
+  std::optional<int> dscp_value;
+  if (audio) {
+    dscp_value = audio->stream.receiver_rtcp_dscp;
+  } else if (video) {
+    dscp_value = video->stream.receiver_rtcp_dscp;
+  }
+  if (dscp_value) {
+    env.SetDscp(static_cast<UdpSocket::DscpMode>(dscp_value.value()));
+  }
+}
+
+}  // namespace
+
+ReceiverSession::Client::~Client() = default;
+
+ReceiverSession::ReceiverSession(Client& client,
+                                 Environment& environment,
+                                 MessagePort& message_port,
+                                 ReceiverConstraints constraints)
+    : client_(client),
+      environment_(environment),
+      constraints_(std::move(constraints)),
+      session_id_(MakeUniqueSessionId("streaming_receiver")),
+      messenger_(std::make_unique<ReceiverSessionMessenger>(
+          message_port,
+          session_id_,
+          [this](Error error) {
+            OSP_DLOG_WARN << "Got a session messenger error: " << error;
+            client_->OnError(this, error);
+          })),
+      packet_router_(*environment_),
+      rpc_messenger_([this](std::vector<uint8_t> message) {
+        this->SendRpcMessage(std::move(message));
+      }),
+      input_messenger_([this](std::vector<uint8_t> message) {
+        if (!negotiated_sender_id_.empty()) {
+          const Error error = this->messenger_->SendInputMessage(
+              negotiated_sender_id_, message);
+          if (!error.ok()) {
+            OSP_LOG_WARN << "Failed to send input message: " << error;
+          }
+        }
+      }) {
+  OSP_CHECK(std::none_of(
+      constraints_.video_codecs.begin(), constraints_.video_codecs.end(),
+      [](VideoCodec c) { return c == VideoCodec::kNotSpecified; }));
+  OSP_CHECK(std::none_of(
+      constraints_.audio_codecs.begin(), constraints_.audio_codecs.end(),
+      [](AudioCodec c) { return c == AudioCodec::kNotSpecified; }));
+
+  messenger_->SetHandler(
+      SenderMessage::Type::kOffer,
+      [this](const std::string& sender_id, SenderMessage message) {
+        OnOffer(sender_id, std::move(message));
+      });
+  messenger_->SetHandler(
+      SenderMessage::Type::kGetCapabilities,
+      [this](const std::string& sender_id, SenderMessage message) {
+        OnCapabilitiesRequest(sender_id, std::move(message));
+      });
+  messenger_->SetHandler(
+      SenderMessage::Type::kRpc,
+      [this](const std::string& sender_id, SenderMessage message) {
+        this->OnRpcMessage(sender_id, std::move(message));
+      });
+  messenger_->SetHandler(
+      SenderMessage::Type::kInput,
+      [this](const std::string& sender_id, SenderMessage message) {
+        this->OnInputMessage(sender_id, std::move(message));
+      });
+  environment_->SetSocketSubscriber(this);
+}
+
+ReceiverSession::~ReceiverSession() {
+  environment_->SetSocketSubscriber(nullptr);
+  // messenger_ must be destroyed before OnReceiversDestroying runs, since it
+  // calls message_port_.ResetClient(). That MessagePort is destroyed before
+  // OnReceiversDestroying returns. See crbug.com/374199735 for more details.
+  messenger_.reset();
+  data_session_.reset();
+  ResetReceivers(Client::kEndOfSession);
+}
+
+void ReceiverSession::SetInputCallback(
+    std::function<void(InputMessage)> callback) {
+  if (callback) {
+    input_messenger_.SetReceiveMessageCallback(
+        [cb = std::move(callback)](std::unique_ptr<InputMessage> message) {
+          cb(std::move(*message));
+        });
+  } else {
+    input_messenger_.SetReceiveMessageCallback(nullptr);
+  }
+}
+
+void ReceiverSession::SetCustomMessageHandler(
+    std::string_view message_namespace,
+    ReceiverSessionMessenger::CustomMessageCallback cb) {
+  messenger_->SetCustomMessageHandler(message_namespace, std::move(cb));
+}
+
+void ReceiverSession::SendInputMessage(const InputMessage& message) {
+  if (negotiated_sender_id_.empty()) {
+    OSP_DLOG_WARN << "Can't send an INPUT message without a currently "
+                     "negotiated session.";
+    return;
+  }
+
+  input_messenger_.SendMessageToRemote(message);
+}
+
+void ReceiverSession::OnSocketReady() {
+  if (pending_offer_) {
+    // InitializeSession() may notify the client, which is allowed to destroy
+    // `this`, so take the pending offer out of our members first and don't
+    // touch any members after this call.
+    const std::unique_ptr<PendingOffer> offer = std::move(pending_offer_);
+    InitializeSession(*offer);
+  }
+}
+
+void ReceiverSession::OnSocketInvalid(const Error& error) {
+  if (pending_offer_) {
+    SendErrorAnswerReply(pending_offer_->sender_id,
+                         pending_offer_->sequence_number, error);
+    pending_offer_.reset();
+  }
+
+  client_->OnError(this,
+                   Error(Error::Code::kSocketFailure,
+                         "The environment is invalid and should be replaced."));
+}
+
+bool ReceiverSession::PendingOffer::IsValid() const {
+  return (selected_audio || selected_video) && !sender_id.empty() &&
+         sequence_number >= 0;
+}
+
+void ReceiverSession::OnOffer(const std::string& sender_id,
+                              SenderMessage message) {
+  // We just drop offers we can't respond to. Note that libcast senders will
+  // always send a strictly positive sequence numbers, but zero is permitted
+  // by the spec.
+  if (message.sequence_number < 0) {
+    OSP_DLOG_WARN
+        << "Dropping offer with missing sequence number, can't respond";
+    return;
+  }
+
+  if (!message.valid) {
+    const Error error(Error::Code::kParameterInvalid,
+                      "Failed to parse malformed OFFER");
+    SendErrorAnswerReply(sender_id, message.sequence_number, error);
+    client_->OnError(this, error);
+    return;
+  }
+
+  auto properties = std::make_unique<PendingOffer>();
+  properties->sender_id = sender_id;
+  properties->sequence_number = message.sequence_number;
+
+  const Offer& offer = std::get<Offer>(message.body);
+
+  if (offer.cast_mode == CastMode::kRemoting) {
+    if (!constraints_.remoting) {
+      SendErrorAnswerReply(
+          sender_id, message.sequence_number,
+
+          Error(Error::Code::kRemotingNotSupported,
+                "This receiver does not have remoting enabled."));
+      return;
+    }
+  }
+
+  properties->mode = offer.cast_mode;
+  SelectStreams(offer, properties.get());
+  if (!properties->IsValid()) {
+    SendErrorAnswerReply(sender_id, message.sequence_number,
+                         Error(Error::Code::kNoStreamSelected,
+                               "Failed to select any streams from OFFER"));
+    return;
+  }
+
+  // Finally, before we update the pending offer let's make sure we don't
+  // already have one.
+  if (pending_offer_) {
+    SendErrorAnswerReply(
+        pending_offer_->sender_id, pending_offer_->sequence_number,
+        Error(Error::Code::kInterrupted,
+              "Received a new OFFER before negotiation could complete."));
+    pending_offer_.reset();
+  }
+
+  switch (environment_->socket_state()) {
+    // If the environment is ready or in a bad state, we can respond
+    // immediately.
+    case Environment::SocketState::kInvalid:
+      SendErrorAnswerReply(
+          sender_id, message.sequence_number,
+          Error(Error::Code::kSocketClosedFailure,
+                "UDP socket is closed, likely due to a bind error."));
+      break;
+
+    case Environment::SocketState::kReady:
+      InitializeSession(*properties);
+      break;
+
+    // Else we need to store the properties we just created until we get a
+    // ready or error event.
+    case Environment::SocketState::kStarting:
+      pending_offer_ = std::move(properties);
+      break;
+  }
+}
+
+void ReceiverSession::OnCapabilitiesRequest(const std::string& sender_id,
+                                            SenderMessage message) {
+  if (message.sequence_number < 0) {
+    OSP_DLOG_WARN
+        << "Dropping offer with missing sequence number, can't respond";
+    return;
+  }
+
+  ReceiverMessage response{
+      ReceiverMessage::Type::kCapabilitiesResponse, message.sequence_number,
+      true /* valid */
+  };
+  if (constraints_.remoting) {
+    response.body = CreateRemotingCapabilityV2();
+  } else {
+    response.valid = false;
+    response.body = ReceiverError(Error::Code::kRemotingNotSupported,
+                                  "Remoting is not supported");
+  }
+
+  // NOTE: we respond to any arbitrary sender here, to allow sender to get
+  // capabilities before making an OFFER.
+  const Error result = messenger_->SendMessage(sender_id, std::move(response));
+  if (!result.ok()) {
+    client_->OnError(this, result);
+  }
+}
+
+void ReceiverSession::OnRpcMessage(const std::string& sender_id,
+                                   SenderMessage message) {
+  if (!message.valid) {
+    OSP_DLOG_WARN
+        << "Bad RPC message. This may or may not represent a serious problem.";
+    return;
+  }
+
+  if (!is_remoting_) {
+    OSP_DLOG_INFO << "Received an RPC message while not remoting, dropping.";
+    return;
+  }
+
+  if (sender_id != negotiated_sender_id_) {
+    OSP_DLOG_INFO << "Received an RPC message from sender " << sender_id
+                  << "--which we haven't negotiated with, dropping.";
+    return;
+  }
+
+  const auto& body = std::get<std::vector<uint8_t>>(message.body);
+  rpc_messenger_.ProcessMessageFromRemote(body);
+}
+
+void ReceiverSession::SendRpcMessage(std::vector<uint8_t> message) {
+  if (!is_remoting_ || negotiated_sender_id_.empty() || !messenger_) {
+    OSP_DLOG_WARN
+        << "Can't send an RPC message without an active remoting session.";
+    return;
+  }
+
+  const Error error =
+      messenger_->SendRpcMessage(negotiated_sender_id_, message);
+  if (!error.ok()) {
+    OSP_LOG_WARN << "Failed to send RPC message: " << error;
+  }
+}
+
+void ReceiverSession::OnInputMessage(const std::string& sender_id,
+                                     SenderMessage message) {
+  if (!message.valid) {
+    OSP_DLOG_WARN << "Bad INPUT message. This may or may not represent a "
+                     "serious problem.";
+    return;
+  }
+
+  if (sender_id != negotiated_sender_id_) {
+    OSP_DLOG_INFO << "Received an INPUT message from sender " << sender_id
+                  << "--which we haven't negotiated with, dropping.";
+    return;
+  }
+
+  const auto& body = std::get<std::vector<uint8_t>>(message.body);
+  input_messenger_.ProcessMessageFromRemote(body);
+}
+
+void ReceiverSession::SelectStreams(const Offer& offer,
+                                    PendingOffer* properties) {
+  if (offer.cast_mode == CastMode::kMirroring) {
+    if (!offer.audio_streams.empty() && !constraints_.audio_codecs.empty()) {
+      properties->selected_audio = SelectStream(constraints_.audio_codecs,
+                                                *client_, offer.audio_streams);
+    }
+    if (!offer.video_streams.empty() && !constraints_.video_codecs.empty()) {
+      properties->selected_video = SelectStream(constraints_.video_codecs,
+                                                *client_, offer.video_streams);
+    }
+    if (constraints_.create_web_transport_server &&
+        offer.data_transport.has_value() &&
+        offer.data_transport->protocol ==
+            DataTransportProtocol::kWebTransport) {
+      properties->selected_data =
+          std::make_unique<DataTransport>(*offer.data_transport);
+    }
+  } else {
+    OSP_CHECK(offer.cast_mode == CastMode::kRemoting);
+    if (offer.audio_streams.size() == 1) {
+      properties->selected_audio =
+          std::make_unique<AudioStream>(offer.audio_streams[0]);
+    }
+    if (offer.video_streams.size() == 1) {
+      properties->selected_video =
+          std::make_unique<VideoStream>(offer.video_streams[0]);
+    }
+  }
+}
+
+void ReceiverSession::InitializeSession(const PendingOffer& properties) {
+  // Enable DSCP on the UDP socket, if enabled and offered by the sender.
+  if (constraints_.enable_dscp) {
+    MaybeSetDscp(properties.selected_audio.get(),
+                 properties.selected_video.get(), *environment_);
+  }
+
+  // The data session must be (re)created before constructing the ANSWER, since
+  // the ANSWER advertises its port and certificate fingerprint.
+  ReceiverDataSession::Reset(data_session_);
+  InitializeDataSession(properties);
+
+  Answer answer = ConstructAnswer(properties);
+  if (!answer.IsValid()) {
+    ReceiverDataSession::Reset(data_session_);
+    // If the answer message is invalid, there is no point in setting up a
+    // negotiation because the sender won't be able to connect to it.
+    SendErrorAnswerReply(properties.sender_id, properties.sequence_number,
+                         Error(Error::Code::kParameterInvalid,
+                               "Failed to construct an ANSWER message"));
+    return;
+  }
+
+  // The sender limits its video to the maximum it gets from this ANSWER. Use
+  // the same function, so the decoder is set up for the same limit.
+  const Resolution max_video_resolution =
+      capture_recommendations::GetRecommendations(answer)
+          .video.maximum.ToResolution();
+
+  // Send the ANSWER before informing the client, in case we have an error, or
+  // the client happens to decide to send a message that depends on the ANSWER
+  // being sent.
+  const Error result = messenger_->SendMessage(
+      properties.sender_id,
+      ReceiverMessage{ReceiverMessage::Type::kAnswer,
+                      properties.sequence_number, true /* valid */,
+                      std::move(answer)});
+  if (!result.ok()) {
+    // Negotiation failed, so tear down the data session we just created.
+    ReceiverDataSession::Reset(data_session_);
+    // NOTE: the client is allowed to destroy `this` in OnError(), so this
+    // must be the last thing we do.
+    client_->OnError(this, result);
+    return;
+  }
+
+  ConfiguredReceivers receivers =
+      SpawnReceivers(properties, max_video_resolution);
+  negotiated_sender_id_ = properties.sender_id;
+
+  if (properties.mode == CastMode::kMirroring) {
+    is_remoting_ = false;
+    client_->OnNegotiated(this, std::move(receivers));
+  } else {
+    is_remoting_ = true;
+    client_->OnRemotingNegotiated(
+        this, RemotingNegotiation{std::move(receivers), &rpc_messenger_});
+  }
+}
+
+std::unique_ptr<Receiver> ReceiverSession::ConstructReceiver(
+    const Stream& stream) {
+  // Session config is currently only for mirroring.
+  SessionConfig config(stream.ssrc, stream.ssrc + 1, stream.rtp_timebase,
+                       stream.channels, stream.target_delay, stream.aes_key,
+                       stream.aes_iv_mask, /* is_pli_enabled */ true,
+                       StreamType::kUnknown, stream.receiver_rtcp_event_log);
+  if (!config.IsValid()) {
+    return nullptr;
+  }
+  return std::make_unique<ReceiverImpl>(*environment_, packet_router_,
+                                        std::move(config));
+}
+
+ReceiverSession::ConfiguredReceivers ReceiverSession::SpawnReceivers(
+    const PendingOffer& properties,
+    const Resolution& max_video_resolution) {
+  OSP_CHECK(properties.IsValid());
+  ResetReceivers(Client::kRenegotiated);
+
+  AudioCaptureConfig audio_config;
+  if (properties.selected_audio) {
+    current_audio_receiver_ =
+        ConstructReceiver(properties.selected_audio->stream);
+    audio_config =
+        AudioCaptureConfig{properties.selected_audio->codec,
+                           properties.selected_audio->stream.channels,
+                           properties.selected_audio->bit_rate,
+                           properties.selected_audio->stream.rtp_timebase,
+                           properties.selected_audio->stream.target_delay,
+                           properties.selected_audio->stream.codec_parameter};
+  }
+
+  VideoCaptureConfig video_config;
+  if (properties.selected_video) {
+    current_video_receiver_ =
+        ConstructReceiver(properties.selected_video->stream);
+    // Give the embedder one resolution that fits the limit in our ANSWER. The
+    // offered list can have sizes larger than our display.
+    std::vector<Resolution> resolutions = {SelectDecodeResolution(
+        properties.selected_video->resolutions, max_video_resolution)};
+    video_config =
+        VideoCaptureConfig{properties.selected_video->codec,
+                           properties.selected_video->max_frame_rate,
+                           properties.selected_video->max_bit_rate,
+                           std::move(resolutions),
+                           properties.selected_video->stream.target_delay,
+                           properties.selected_video->stream.codec_parameter};
+  }
+
+  bool input_enabled = false;
+  if (constraints_.supports_input_events) {
+    const auto* video = properties.selected_video.get();
+    if (video &&
+        Contains(video->stream.rtp_extensions, kInputEventsRtpExtension)) {
+      input_enabled = true;
+    }
+  }
+
+  return ConfiguredReceivers{current_audio_receiver_.get(),
+                             std::move(audio_config),
+                             current_video_receiver_.get(),
+                             std::move(video_config),
+                             input_enabled,
+                             properties.sender_id};
+}
+
+void ReceiverSession::ResetReceivers(Client::ReceiversDestroyingReason reason) {
+  if (current_video_receiver_ || current_audio_receiver_) {
+    client_->OnReceiversDestroying(this, reason);
+    current_audio_receiver_.reset();
+    current_video_receiver_.reset();
+    rpc_messenger_.Reset();
+  }
+  is_remoting_ = false;
+}
+
+Answer ReceiverSession::ConstructAnswer(const PendingOffer& properties) {
+  OSP_CHECK(properties.IsValid());
+
+  // NOTE: The stream_indexes are intended to be always audio first, video
+  // second. Related arrays, such as stream_ssrcs and rtp_extensions, are
+  // expected to follow the same ordering.
+  std::vector<int> stream_indexes;
+  std::vector<Ssrc> stream_ssrcs;
+  std::vector<int> stream_indexes_with_events;
+  Constraints constraints;
+  if (properties.selected_audio) {
+    stream_indexes.push_back(properties.selected_audio->stream.index);
+    stream_ssrcs.push_back(properties.selected_audio->stream.ssrc + 1);
+
+    if (properties.selected_audio->stream.receiver_rtcp_event_log) {
+      stream_indexes_with_events.push_back(
+          properties.selected_audio->stream.index);
+    }
+
+    for (const auto& limit : constraints_.audio_limits) {
+      if (limit.codec == properties.selected_audio->codec ||
+          limit.applies_to_all_codecs) {
+        constraints.audio = AudioConstraints{
+            limit.max_sample_rate, limit.max_channels, limit.min_bit_rate,
+            limit.max_bit_rate,    limit.max_delay,
+        };
+        break;
+      }
+    }
+  }
+
+  if (properties.selected_video) {
+    for (const auto& limit : constraints_.video_limits) {
+      if (limit.codec == properties.selected_video->codec ||
+          limit.applies_to_all_codecs) {
+        constraints.video = VideoConstraints{
+            limit.max_pixels_per_second, std::nullopt, /* min dimensions */
+            limit.max_dimensions,        limit.min_bit_rate,
+            limit.max_bit_rate,          limit.max_delay,
+        };
+        break;
+      }
+    }
+  }
+
+  std::optional<DisplayDescription> display;
+  if (constraints_.display_description) {
+    const auto* d = constraints_.display_description.get();
+    display = DisplayDescription{d->dimensions, std::nullopt,
+                                 d->can_scale_content
+                                     ? AspectRatioConstraint::kVariable
+                                     : AspectRatioConstraint::kFixed};
+  }
+
+  // Only set the constraints in the answer if they are valid (meaning we
+  // successfully found limits above).
+  std::optional<Constraints> answer_constraints;
+  if (constraints.IsValid()) {
+    answer_constraints = std::move(constraints);
+  }
+
+  std::vector<int> receiver_rtcp_dscp;
+  if (constraints_.enable_dscp) {
+    if (properties.selected_audio &&
+        properties.selected_audio->stream.receiver_rtcp_dscp) {
+      receiver_rtcp_dscp.push_back(properties.selected_audio->stream.index);
+    }
+    if (properties.selected_video &&
+        properties.selected_video->stream.receiver_rtcp_dscp) {
+      receiver_rtcp_dscp.push_back(properties.selected_video->stream.index);
+    }
+  }
+
+  if (properties.selected_video) {
+    stream_indexes.push_back(properties.selected_video->stream.index);
+    stream_ssrcs.push_back(properties.selected_video->stream.ssrc + 1);
+  }
+
+  std::vector<std::vector<std::string>> rtp_extensions;
+  if (constraints_.supports_input_events) {
+    const bool sender_requested_input_events =
+        properties.selected_video &&
+        Contains(properties.selected_video->stream.rtp_extensions,
+                 kInputEventsRtpExtension);
+
+    if (sender_requested_input_events) {
+      rtp_extensions.emplace_back();
+      rtp_extensions.push_back({kInputEventsRtpExtension});
+    }
+  }
+
+  std::optional<Answer::DataTransportConfig> data_transport;
+  if (data_session_) {
+    data_transport = Answer::DataTransportConfig{
+        .protocol = DataTransportProtocol::kWebTransport,
+        .port = data_session_->port(),
+        .certificate_fingerprint = std::string(data_session_->fingerprint())};
+  }
+
+  return Answer{
+      .udp_port = environment_->GetBoundLocalEndpoint().port,
+      .send_indexes = std::move(stream_indexes),
+      .ssrcs = std::move(stream_ssrcs),
+      .constraints = answer_constraints,
+      .display = std::move(display),
+      .receiver_rtcp_event_log = std::move(stream_indexes_with_events),
+      .receiver_rtcp_dscp = receiver_rtcp_dscp,
+
+      // TODO(crbug.com/40238532): re-add support for adaptive playout delay??
+      .rtp_extensions = std::move(rtp_extensions),
+      .data_transport = std::move(data_transport)};
+}
+
+ReceiverCapability ReceiverSession::CreateRemotingCapabilityV2() {
+  // If we don't support remoting, there is no reason to respond to
+  // capability requests--they are not used for mirroring.
+  OSP_CHECK(constraints_.remoting);
+  ReceiverCapability capability;
+  capability.remoting_version = kSupportedRemotingVersion;
+
+  for (const AudioCodec& codec : constraints_.audio_codecs) {
+    capability.media_capabilities.push_back(ToCapability(codec));
+  }
+  for (const VideoCodec& codec : constraints_.video_codecs) {
+    capability.media_capabilities.push_back(ToCapability(codec));
+  }
+
+  if (constraints_.remoting->supports_chrome_audio_codecs) {
+    capability.media_capabilities.push_back(MediaCapability::kAudio);
+  }
+  if (constraints_.remoting->supports_4k) {
+    capability.media_capabilities.push_back(MediaCapability::k4k);
+  }
+  return capability;
+}
+
+void ReceiverSession::SendErrorAnswerReply(const std::string& sender_id,
+                                           int sequence_number,
+                                           const Error& error) {
+  OSP_DLOG_WARN << error;
+  const Error result = messenger_->SendMessage(
+      sender_id,
+      ReceiverMessage{ReceiverMessage::Type::kAnswer, sequence_number,
+                      false /* valid */, ReceiverError(error)});
+
+  // NOTE: we intentionally do not notify the client here. The client is
+  // allowed to destroy `this` from OnError(), and callers of this method may
+  // still access `this` afterwards. Callers that need to surface an error to
+  // the client are responsible for doing so as their final action.
+  if (!result.ok()) {
+    OSP_LOG_WARN << "Failed to send error ANSWER to sender: " << result;
+  }
+}
+
+void ReceiverSession::InitializeDataSession(const PendingOffer& properties) {
+  if (!properties.selected_data) {
+    return;
+  }
+  // The data transport is only selected if create_web_transport_server is set.
+  OSP_CHECK(constraints_.create_web_transport_server);
+  TaskRunner& task_runner = environment_->task_runner();
+  const IPEndpoint local_endpoint{environment_->GetBoundLocalEndpoint().address,
+                                  0};
+  data_session_ = ReceiverDataSession::Create(
+      *this, task_runner, constraints_.create_web_transport_server(task_runner),
+      local_endpoint);
+  if (!data_session_) {
+    OSP_LOG_WARN << "Failed to set up the data session; the ANSWER will not "
+                    "include a data transport";
+  }
+}
+
+void ReceiverSession::OnNewDataChannel(DataSessionBase* data_session,
+                                       std::unique_ptr<DataChannel> channel) {
+  // Only the current data session reports here: Reset() detaches any previous
+  // one.
+  OSP_CHECK_EQ(data_session_.get(), data_session);
+  client_->OnNewDataChannel(this, std::move(channel));
+}
+
+void ReceiverSession::OnDataSessionClosed(DataSessionBase* data_session,
+                                          const Error& error) {
+  OSP_CHECK_EQ(data_session_.get(), data_session);
+  // Called from its own task, so the data session is not on the call stack.
+  data_session_.reset();
+  // The client may renegotiate or destroy this session from here.
+  client_->OnDataSessionClosed(this, error);
+}
+
+}  // namespace openscreen::cast
