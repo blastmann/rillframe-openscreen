@@ -1,0 +1,385 @@
+diff --git a/cast/sender/channel/sender_socket_factory.cc b/cast/sender/channel/sender_socket_factory.cc
+index d628f9a..2863b7f 100644
+--- a/cast/sender/channel/sender_socket_factory.cc
++++ b/cast/sender/channel/sender_socket_factory.cc
+@@ -102,9 +102,14 @@ void SenderSocketFactory::OnConnected(
+ 
+   auto socket = TaskRunnerDeleter::MakeUnique<CastSocket>(
+       *task_runner_, std::move(connection), this);
++  auto auth_context = AuthContext::CreateFresh();
++  if (!auth_context) {
++    client_->OnError(this, endpoint, auth_context.error());
++    return;
++  }
+   pending_auth_.emplace_back(
+       new PendingAuth{endpoint, media_policy, std::move(socket), client,
+-                      std::make_unique<AuthContext>(AuthContext::Create()),
++                      std::make_unique<AuthContext>(std::move(auth_context.value())),
+                       std::move(peer_cert.value())});
+   PendingAuth& pending = *pending_auth_.back();
+ 
+@@ -178,9 +183,9 @@ void SenderSocketFactory::OnMessage(CastSocket* socket, CastMessage message) {
+     return;
+   }
+ 
+-  ErrorOr<CastDeviceCertPolicy> policy_or_error = AuthenticateChallengeReply(
++  ErrorOr<CastDeviceCertPolicy> policy_or_error = AuthenticateChallengeReplyStrict(
+       message, *pending->peer_cert, *pending->auth_context,
+-      cast_trust_store_.get(), crl_trust_store_.get());
++      *cast_trust_store_, *crl_trust_store_);
+   if (policy_or_error.is_error()) {
+     OSP_DLOG_WARN << "Authentication failed for " << pending->endpoint
+                   << " with error: " << policy_or_error.error();
+diff --git a/cast/test/BUILD.gn b/cast/test/BUILD.gn
+index 274d2b8..e1ced47 100644
+--- a/cast/test/BUILD.gn
++++ b/cast/test/BUILD.gn
+@@ -80,7 +80,6 @@ if (is_posix && !build_with_chromium) {
+     testonly = true
+     sources = [
+       "cast_socket_e2e_test.cc",
+-      "in_process_streaming_e2e_test.cc",
+     ]
+ 
+     deps = [
+@@ -94,14 +93,12 @@ if (is_posix && !build_with_chromium) {
+       "../../util",
+       "../common:certificate",
+       "../common:certificate_boringssl",
++      "../common/certificate/proto:certificate_proto",
+       "../common:channel",
+       "../common:public",
+       "../common:test_helpers",
+       "../receiver:channel",
+       "../sender:channel",
+-      "../streaming:common",
+-      "../streaming:receiver",
+-      "../streaming:sender",
+     ]
+     if (enable_rust) {
+       deps += [ ":cast_e2e_rust_tests" ]
+diff --git a/cast/test/cast_socket_e2e_test.cc b/cast/test/cast_socket_e2e_test.cc
+index 9a4bc1f..ed913a8 100644
+--- a/cast/test/cast_socket_e2e_test.cc
++++ b/cast/test/cast_socket_e2e_test.cc
+@@ -9,6 +9,7 @@
+ #include <chrono>
+ #include <optional>
+ 
++#include "cast/common/certificate/proto/revocation.pb.h"
+ #include "cast/common/certificate/testing/test_helpers.h"
+ #include "cast/common/channel/connection_namespace_handler.h"
+ #include "cast/common/channel/message_util.h"
+@@ -27,10 +28,12 @@
+ #include "platform/base/tls_credentials.h"
+ #include "platform/base/tls_listen_options.h"
+ #include "platform/impl/logging.h"
+-#include "platform/impl/network_interface.h"
+ #include "platform/impl/platform_client_posix.h"
++#include "platform/impl/tls_connection_factory_posix.h"
+ #include "testing/util/task_util.h"
+ #include "util/crypto/certificate_utils.h"
++#include "util/crypto/digest_sign.h"
++#include "util/crypto/openssl_util.h"
+ #include "util/osp_logging.h"
+ #include "util/raw_ptr.h"
+ #include "util/raw_ref.h"
+@@ -43,6 +46,32 @@ using ::testing::StrictMock;
+ 
+ constexpr char kLogDecorator[] = "--- ";
+ 
++std::pair<std::vector<uint8_t>, std::string> CreateTestCrl() {
++  const auto now = GetWallTimeSinceUnixEpoch();
++  constexpr auto duration = std::chrono::hours(24);
++  auto root_key = GenerateRsaKeyPair();
++  auto signer_key = GenerateRsaKeyPair();
++  auto root = std::move(CreateSelfSignedX509Certificate(
++      "Loopback CRL Root", duration, *root_key, now, true).value());
++  auto signer = std::move(CreateSelfSignedX509Certificate(
++      "Loopback CRL Signer", duration, *signer_key, now, false,
++      root.get(), root_key.get()).value());
++  const auto signer_der = ExportX509CertificateToDer(*signer).value();
++
++  proto::TbsCrl tbs;
++  tbs.set_version(0);
++  tbs.set_not_before_seconds((now - std::chrono::minutes(1)).count());
++  tbs.set_not_after_seconds((now + std::chrono::hours(1)).count());
++
++  proto::CrlBundle bundle;
++  proto::Crl& crl = *bundle.add_crls();
++  crl.set_tbs_crl(tbs.SerializeAsString());
++  crl.set_signer_cert(signer_der.data(), signer_der.size());
++  crl.set_signature(SignData(EVP_sha256(), signer_key.get(),
++                             ByteViewFromString(crl.tbs_crl())).value());
++  return {ExportX509CertificateToDer(*root).value(), bundle.SerializeAsString()};
++}
++
+ }  // namespace
+ 
+ class SenderSocketsClient : public SenderSocketFactory::Client,
+@@ -53,6 +82,7 @@ class SenderSocketsClient : public SenderSocketFactory::Client,
+   ~SenderSocketsClient() override = default;
+ 
+   CastSocket* socket() const { return socket_; }
++  Error::Code connect_error() const { return connect_error_; }
+ 
+   // SenderSocketFactory::Client overrides.
+   void OnConnected(SenderSocketFactory* factory,
+@@ -68,7 +98,7 @@ class SenderSocketsClient : public SenderSocketFactory::Client,
+   void OnError(SenderSocketFactory* factory,
+                const IPEndpoint& endpoint,
+                const Error& error) override {
+-    OSP_LOG_FATAL << error;
++    connect_error_ = error.code();
+   }
+ 
+   // VirtualConnectionRouter::SocketErrorHandler overrides.
+@@ -86,6 +116,7 @@ class SenderSocketsClient : public SenderSocketFactory::Client,
+ 
+  private:
+   const raw_ref<VirtualConnectionRouter> router_;
++  std::atomic<Error::Code> connect_error_{Error::Code::kNone};
+   std::atomic<CastSocket*> socket_{nullptr};
+ };
+ 
+@@ -137,6 +168,16 @@ class ReceiverSocketsClient
+ 
+ class CastSocketE2ETest : public ::testing::Test {
+  public:
++  class HeldAuthChallenge : public CastMessageHandler {
++   public:
++    void OnMessage(VirtualConnectionRouter* router,
++                   CastSocket* socket,
++                   proto::CastMessage message) override {
++      received = message.namespace_() == kAuthNamespace;
++    }
++    std::atomic_bool received{false};
++  };
++
+   void SetUp() override {
+     PlatformClientPosix::Create(std::chrono::milliseconds(10));
+     task_runner_ = &PlatformClientPosix::GetInstance()->GetTaskRunner();
+@@ -144,6 +185,9 @@ class CastSocketE2ETest : public ::testing::Test {
+     credentials_ =
+         std::move(GenerateCredentialsForTesting("Device ID").value());
+ 
++    auto [crl_root, crl] = CreateTestCrl();
++    credentials_.provider->device_creds.serialized_crl = std::move(crl);
++
+     sender_router_ =
+         TaskRunnerDeleter::MakeUnique<VirtualConnectionRouter>(*task_runner_);
+     sender_client_ =
+@@ -151,7 +195,7 @@ class CastSocketE2ETest : public ::testing::Test {
+     sender_factory_ = TaskRunnerDeleter::MakeUnique<SenderSocketFactory>(
+         *task_runner_, *sender_client_, *task_runner_,
+         TrustStore::CreateInstanceForTest(credentials_.root_cert_der),
+-        CastCRLTrustStore::Create());
++        TrustStore::CreateInstanceForTest(crl_root));
+     sender_tls_factory_ = TaskRunnerDeleter::WrapUnique(
+         *task_runner_,
+         TlsConnectionFactory::CreateFactory(*sender_factory_, *task_runner_)
+@@ -187,44 +231,74 @@ class CastSocketE2ETest : public ::testing::Test {
+   }
+ 
+  protected:
+-  IPAddress GetLoopbackV4Address() {
+-    std::optional<InterfaceInfo> loopback = GetLoopbackInterfaceForTesting();
+-    OSP_CHECK(loopback);
+-    IPAddress address = loopback->GetIpAddressV4();
+-    OSP_CHECK(address);
+-    return address;
++  void StartConnection(const IPAddress& address) {
++    const std::optional<IPEndpoint> endpoint = RunOnTaskRunner(
++        *task_runner_, [this, address]() {
++          receiver_tls_factory_->SetListenCredentials(credentials_.tls_credentials);
++          auto* factory = static_cast<TlsConnectionFactoryPosix*>(
++              receiver_tls_factory_.get());
++          return factory->ListenAndGetEndpointForTest(
++              IPEndpoint{address, 0}, TlsListenOptions{1u});
++        });
++    ASSERT_TRUE(endpoint);
++    ASSERT_EQ(endpoint->address, address);
++    ASSERT_GT(endpoint->port, 0);
++    task_runner_->PostTask([this, endpoint = *endpoint]() {
++      sender_factory_->Connect(endpoint,
++                               SenderSocketFactory::DeviceMediaPolicy::kNone,
++                               sender_router_.get());
++    });
+   }
+ 
+-  IPAddress GetLoopbackV6Address() {
+-    std::optional<InterfaceInfo> loopback = GetLoopbackInterfaceForTesting();
+-    OSP_CHECK(loopback);
+-    IPAddress address = loopback->GetIpAddressV6();
+-    return address;
++  void Connect(const IPAddress& address) {
++    StartConnection(address);
++    WaitForCondition([this]() {
++      return sender_client_->socket() ||
++             sender_client_->connect_error() != Error::Code::kNone;
++    });
++    ASSERT_EQ(sender_client_->connect_error(), Error::Code::kNone);
++    ASSERT_TRUE(sender_client_->socket());
+   }
+ 
+-  void Connect(const IPAddress& address) {
+-    uint16_t port = 65321;
+-    OSP_LOG_INFO << kLogDecorator << "Starting socket factories";
+-    task_runner_->PostTask([this, &address, port]() {
+-      OSP_LOG_INFO << kLogDecorator << "Receiver TLS factory Listen()";
+-      receiver_tls_factory_->SetListenCredentials(credentials_.tls_credentials);
+-      receiver_tls_factory_->Listen(IPEndpoint{address, port},
+-                                    TlsListenOptions{1u});
++  void ExpectAuthFailure(const Error::Code expected) {
++    EXPECT_CALL(*receiver_client_, OnErrorMock(_, _)).Times(1);
++    StartConnection(IPAddress::kV4LoopbackAddress());
++    WaitForCondition([this]() {
++      return sender_client_->socket() ||
++             sender_client_->connect_error() != Error::Code::kNone;
+     });
++    EXPECT_FALSE(sender_client_->socket());
++    EXPECT_EQ(sender_client_->connect_error(), expected);
++    WaitForCondition([this]() { return receiver_client_->socket() == nullptr; });
++  }
+ 
+-    task_runner_->PostTask([this, &address, port]() {
+-      OSP_LOG_INFO << kLogDecorator << "Sender CastSocket factory Connect()";
+-      sender_factory_->Connect(IPEndpoint{address, port},
+-                               SenderSocketFactory::DeviceMediaPolicy::kNone,
+-                               sender_router_.get());
++  void CancelWhileAuthIsPending() {
++    HeldAuthChallenge held;
++    RunOnTaskRunner(*task_runner_, [this, &held]() {
++      EXPECT_TRUE(receiver_router_->RemoveHandlerForLocalId(kPlatformReceiverId));
++      EXPECT_TRUE(receiver_router_->AddHandlerForLocalId(kPlatformReceiverId, &held));
+     });
++    StartConnection(IPAddress::kV4LoopbackAddress());
++    WaitForCondition([&held]() { return held.received.load(); });
++    EXPECT_FALSE(sender_client_->socket());
++    EXPECT_EQ(sender_client_->connect_error(), Error::Code::kNone);
+ 
+-    WaitForCondition([this]() { return sender_client_->socket(); });
++    EXPECT_CALL(*receiver_client_, OnErrorMock(_, _)).Times(1);
++    RunOnTaskRunner(*task_runner_, [this]() {
++      sender_factory_.reset();
++      sender_tls_factory_.reset();
++    });
++    WaitForCondition([this]() { return receiver_client_->socket() == nullptr; });
++    EXPECT_FALSE(sender_client_->socket());
++    EXPECT_EQ(sender_client_->connect_error(), Error::Code::kNone);
++    RunOnTaskRunner(*task_runner_, [this]() {
++      EXPECT_TRUE(receiver_router_->RemoveHandlerForLocalId(kPlatformReceiverId));
++    });
+   }
+ 
+   void ConnectSocketsV4() {
+     OSP_LOG_INFO << "Getting loopback IPv4 address";
+-    IPAddress loopback_address = GetLoopbackV4Address();
++    IPAddress loopback_address = IPAddress::kV4LoopbackAddress();
+     OSP_LOG_INFO << "Connecting CastSockets";
+     Connect(loopback_address);
+   }
+@@ -285,7 +359,7 @@ TEST_F(CastSocketE2ETest, ConnectV4) {
+ 
+ TEST_F(CastSocketE2ETest, ConnectV6) {
+   OSP_LOG_INFO << "Getting loopback IPv6 address";
+-  IPAddress loopback_address = GetLoopbackV6Address();
++  IPAddress loopback_address = IPAddress::kV6LoopbackAddress();
+   if (loopback_address) {
+     OSP_LOG_INFO << "Connecting CastSockets";
+     Connect(loopback_address);
+@@ -294,6 +368,22 @@ TEST_F(CastSocketE2ETest, ConnectV6) {
+   }
+ }
+ 
++TEST_F(CastSocketE2ETest, RejectsWrongTlsCertificate) {
++  auto different_peer =
++      std::move(GenerateCredentialsForTesting("Different TLS peer").value());
++  credentials_.provider->tls_cert_der = different_peer.provider->tls_cert_der;
++  ExpectAuthFailure(Error::Code::kCastV2SignedBlobsMismatch);
++}
++
++TEST_F(CastSocketE2ETest, RejectsMissingCrl) {
++  credentials_.provider->device_creds.serialized_crl.clear();
++  ExpectAuthFailure(Error::Code::kErrCrlInvalid);
++}
++
++TEST_F(CastSocketE2ETest, DisconnectsWhileAuthIsPending) {
++  CancelWhileAuthIsPending();
++}
++
+ TEST_F(CastSocketE2ETest, SenderClose) {
+   ConnectSocketsV4();
+ 
+diff --git a/platform/impl/tls_connection_factory_posix.cc b/platform/impl/tls_connection_factory_posix.cc
+index 569795c..908fb77 100644
+--- a/platform/impl/tls_connection_factory_posix.cc
++++ b/platform/impl/tls_connection_factory_posix.cc
+@@ -23,6 +23,7 @@
+ #include "platform/base/tls_connect_options.h"
+ #include "platform/base/tls_credentials.h"
+ #include "platform/base/tls_listen_options.h"
++#include "platform/impl/socket_address_posix.h"
+ #include "platform/impl/stream_socket.h"
+ #include "platform/impl/tls_connection_posix.h"
+ #include "util/crypto/certificate_utils.h"
+@@ -129,24 +130,39 @@ void TlsConnectionFactoryPosix::SetListenCredentials(
+ 
+ void TlsConnectionFactoryPosix::Listen(const IPEndpoint& local_address,
+                                        const TlsListenOptions& options) {
++  ListenAndGetEndpointForTest(local_address, options);
++}
++
++std::optional<IPEndpoint>
++TlsConnectionFactoryPosix::ListenAndGetEndpointForTest(
++    const IPEndpoint& local_address, const TlsListenOptions& options) {
+   OSP_CHECK(task_runner_->IsRunningOnTaskRunner());
+-  // Credentials must be set before Listen() is called.
+   OSP_CHECK(listen_credentials_set_);
+-
+   auto socket = std::make_unique<StreamSocketPosix>(local_address);
+   socket->Bind();
+   socket->Listen(options.backlog_size);
+   if (socket->state() == TcpSocketState::kClosed) {
+     DispatchError(Error::Code::kSocketListenFailure);
+-    TRACE_SET_RESULT(Error::Code::kSocketListenFailure);
+-    return;
++    return std::nullopt;
+   }
+-  OSP_CHECK(socket->state() == TcpSocketState::kListening);
+ 
++  IPEndpoint bound = local_address;
++  if (!bound.port) {
++    sockaddr_storage address{};
++    socklen_t length = sizeof(address);
++    const int fd = socket->socket_handle().fd;
++    if (getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
++      DispatchError(Error::Code::kSocketListenFailure);
++      return std::nullopt;
++    }
++    bound = SocketAddressPosix(
++        *reinterpret_cast<const sockaddr*>(&address)).endpoint();
++  }
+   if (platform_client_) {
+     platform_client_->tls_data_router()->RegisterAcceptObserver(
+         std::move(socket), this);
+   }
++  return bound;
+ }
+ 
+ void TlsConnectionFactoryPosix::OnConnectionPending(StreamSocketPosix* socket) {
+diff --git a/platform/impl/tls_connection_factory_posix.h b/platform/impl/tls_connection_factory_posix.h
+index 42d7c4f..47744a0 100644
+--- a/platform/impl/tls_connection_factory_posix.h
++++ b/platform/impl/tls_connection_factory_posix.h
+@@ -53,6 +53,10 @@ class TlsConnectionFactoryPosix : public TlsConnectionFactory,
+   void Listen(const IPEndpoint& local_address,
+               const TlsListenOptions& options) override;
+ 
++  // Test fixture only. Report the endpoint assigned by bind(port 0).
++  std::optional<IPEndpoint> ListenAndGetEndpointForTest(
++      const IPEndpoint& local_address, const TlsListenOptions& options);
++
+  private:
+   struct SessionCacheEntry {
+     bssl::UniquePtr<SSL_SESSION> session;

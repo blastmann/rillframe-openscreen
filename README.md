@@ -1,3 +1,18 @@
+# Rillframe / openscreen
+
+Open Screen with Rillframe Cast sender authentication and C ABI changes. The Linux branch carries the common changes. Windows adds DLL exports. The archive contains test-only patches, kept separate from runtime code. Upstream submodule pointers are preserved. Build dependencies are external, including Abseil 1fc748ff47859c3a041b9c2d7cfa5dfb22ae4ec6 and BoringSSL 26e8a8acb91a0cfbd2f95bf7245e2eb87d533a2f. See LICENSE for the source terms, including the Rillframe changes. Third-party files retain their own notices.
+
+[Upstream](https://chromium.googlesource.com/openscreen) commit `14075f110e72d519ef6b73bc7418aa4c163ac1ff`, tree `1fe5b8b38a2ed036c461ffcd65548e192622b169`. The upstream branch is a single exact source snapshot without preceding history. This is an independent downstream repository.
+
+The main branch adds this guide and any archived material to `windows`. For exact build inputs use the source branches below. Inspect changes with `git diff origin/upstream..origin/windows`.
+
+| Source branch | Commit |
+| --- | --- |
+| linux | `1d60650641c35cd5f888f928bad24a21d1a314a7` |
+| windows | `a525e37ae61db87919ae109d6593334d2b67c523` |
+
+---
+
 # Open Screen Library
 
 The Open Screen Library implements the Open Screen Protocol, Multicast DNS and

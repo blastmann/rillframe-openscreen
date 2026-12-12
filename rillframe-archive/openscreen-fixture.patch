@@ -1,0 +1,79 @@
+diff --git a/cast/common/BUILD.gn b/cast/common/BUILD.gn
+--- a/cast/common/BUILD.gn
++++ b/cast/common/BUILD.gn
+@@ -54,6 +54,7 @@
+   visibility += [
+     "../..:openscreen_unittests",
+     "../sender:rillframe_cast_auth",
++    "../sender:rillframe_cast_auth_fixture",
+     "../standalone_receiver:cast_receiver",
+     "../standalone_sender:*",
+     "../test:*",
+diff --git a/cast/sender/BUILD.gn b/cast/sender/BUILD.gn
+--- a/cast/sender/BUILD.gn
++++ b/cast/sender/BUILD.gn
+@@ -161,6 +161,30 @@
+     ]
+   }
+
++  openscreen_source_set("rillframe_cast_auth_fixture_objects") {
++    testonly = true
++    sources = [ "c_abi/rillframe_cast_auth.cc" ]
++    defines = [ "RILLFRAME_CAST_AUTH_TEST_FIXTURE_ROOTS" ]
++    deps = [
++      ":channel",
++      "../common/channel/proto:channel_proto",
++      "../../platform",
++    ]
++  }
++
++  shared_library("rillframe_cast_auth_fixture") {
++    testonly = true
++    deps = [
++      ":rillframe_cast_auth_fixture_objects",
++      "../common:certificate_boringssl",
++    ]
++    inputs = [ "c_abi/rillframe_cast_auth.map" ]
++    ldflags = [
++      "-Wl,--version-script=" + rebase_path(inputs[0], root_build_dir),
++      "-Wl,-z,defs",
++    ]
++  }
++
+   shared_library("rillframe_cast_auth") {
+     deps = [
+       ":rillframe_cast_auth_abi_objects",
+diff --git a/cast/sender/c_abi/rillframe_cast_auth.cc b/cast/sender/c_abi/rillframe_cast_auth.cc
+--- a/cast/sender/c_abi/rillframe_cast_auth.cc
++++ b/cast/sender/c_abi/rillframe_cast_auth.cc
+@@ -9,6 +9,10 @@
+ #include "cast/common/public/parsed_certificate.h"
+ #include "cast/sender/channel/cast_auth_util.h"
+ #include "platform/base/error.h"
++
++#ifdef RILLFRAME_CAST_AUTH_TEST_FIXTURE_ROOTS
++#include "cast/sender/c_abi/test_roots.inc"
++#endif
+
+ using openscreen::ByteView;
+ using openscreen::Error;
+@@ -140,11 +144,17 @@
+   if (peer_der_size > RILLFRAME_CAST_AUTH_MAX_TLS_DER_BYTES) {
+     return RILLFRAME_CAST_AUTH_SIZE_LIMIT;
+   }
++#ifdef RILLFRAME_CAST_AUTH_TEST_FIXTURE_ROOTS
++  auto cast_roots = TrustStore::CreateInstanceForTest(kTestCastRoot);
++  auto crl_roots = TrustStore::CreateInstanceForTest(kTestCrlRoot);
++#else
++  auto cast_roots = openscreen::cast::CastTrustStore::Create();
++  auto crl_roots = openscreen::cast::CastCRLTrustStore::Create();
++#endif
+   return openscreen::cast::BeginCastAuth(
+       ByteView(peer_der, peer_der_size),
+       openscreen::ByteBuffer(out_nonce, out_nonce_size),
+-      openscreen::cast::CastTrustStore::Create(),
+-      openscreen::cast::CastCRLTrustStore::Create(), out_context);
++      std::move(cast_roots), std::move(crl_roots), out_context);
+ }
+
+ extern "C" RILLFRAME_EXPORT rillframe_cast_auth_status rillframe_cast_auth_verify(

@@ -1,0 +1,14 @@
+diff --git a/cast/sender/channel/cast_auth_util_unittest.cc b/cast/sender/channel/cast_auth_util_unittest.cc
+index bdd79ef..9d176c5 100644
+--- a/cast/sender/channel/cast_auth_util_unittest.cc
++++ b/cast/sender/channel/cast_auth_util_unittest.cc
+@@ -392,6 +392,9 @@ bool RunTest(const proto::DeviceCertTest& test_case) {
+         GetSpecificTestDataPath() + "certificates/cast_crl_test_root_ca.pem");
+     cast_trust_store = TrustStore::CreateInstanceFromPemFile(
+         GetSpecificTestDataPath() + "certificates/cast_test_root_ca.pem");
++  } else {
++    crl_trust_store = CastCRLTrustStore::Create();
++    cast_trust_store = CastTrustStore::Create();
+   }
+ 
+   std::vector<std::string> certificate_chain;
