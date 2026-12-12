@@ -8,6 +8,13 @@
 extern "C" {
 #endif
 
+/* Mark declarations before MSVC sees the corresponding DLL definitions. */
+#if defined(_WIN32) && defined(RILLFRAME_CAST_AUTH_BUILD_DLL)
+#define RILLFRAME_CAST_AUTH_API __declspec(dllexport)
+#else
+#define RILLFRAME_CAST_AUTH_API
+#endif
+
 #define RILLFRAME_CAST_AUTH_ABI_1 1u
 #define RILLFRAME_CAST_AUTH_NONCE_BYTES 16u
 #define RILLFRAME_CAST_AUTH_MAX_TLS_DER_BYTES (16u * 1024u)
@@ -41,7 +48,7 @@ enum {
   RILLFRAME_CAST_AUTH_POLICY_AUDIO_ONLY = 2,
 };
 
-uint32_t rillframe_cast_auth_abi_version(void);
+RILLFRAME_CAST_AUTH_API uint32_t rillframe_cast_auth_abi_version(void);
 
 /*
  * Call after completing TLS, with the DER of that connection's actual peer
@@ -56,7 +63,8 @@ uint32_t rillframe_cast_auth_abi_version(void);
  * handle and must release it with rillframe_cast_auth_free(). On failure,
  * a usable out_context is set to NULL.
  */
-rillframe_cast_auth_status rillframe_cast_auth_begin(
+RILLFRAME_CAST_AUTH_API rillframe_cast_auth_status
+rillframe_cast_auth_begin(
     const uint8_t* peer_der,
     size_t peer_der_size,
     uint8_t* out_nonce,
@@ -70,7 +78,8 @@ rillframe_cast_auth_status rillframe_cast_auth_begin(
  * on the same handle are allowed if they use separate buffers; one claims it.
  * The policy output is NONE on failure, where output storage was supplied.
  */
-rillframe_cast_auth_status rillframe_cast_auth_verify(
+RILLFRAME_CAST_AUTH_API rillframe_cast_auth_status
+rillframe_cast_auth_verify(
     rillframe_cast_auth_context* context,
     const uint8_t* reply,
     size_t reply_size,
@@ -80,7 +89,9 @@ rillframe_cast_auth_status rillframe_cast_auth_verify(
  * Release exactly once after all calls using the handle have returned. NULL is
  * allowed. The handle is invalid after this call.
  */
-void rillframe_cast_auth_free(rillframe_cast_auth_context* context);
+RILLFRAME_CAST_AUTH_API void rillframe_cast_auth_free(rillframe_cast_auth_context* context);
+
+#undef RILLFRAME_CAST_AUTH_API
 
 #ifdef __cplusplus
 }
