@@ -12,6 +12,7 @@
 #include "cast/common/certificate/cast_cert_validator.h"
 #include "cast/common/certificate/cast_crl.h"
 #include "cast/common/certificate/date_time.h"
+#include "cast/common/channel/message_util.h"
 #include "cast/common/channel/proto/cast_channel.pb.h"
 #include "cast/common/public/parsed_certificate.h"
 #include "cast/common/public/trust_store.h"
@@ -187,6 +188,16 @@ AuthContext AuthContext::Create() {
 }
 
 // static
+ErrorOr<AuthContext> AuthContext::CreateFresh() {
+  std::string nonce(kNonceSizeInBytes, '\0');
+  if (RAND_bytes(reinterpret_cast<uint8_t*>(nonce.data()), nonce.size()) != 1) {
+    return Error(Error::Code::kFatalSSLError,
+                 "Failed to generate a Cast challenge nonce.");
+  }
+  return AuthContext(nonce, /*is_attempt_nonce=*/true);
+}
+
+// static
 AuthContext AuthContext::CreateForTest(const std::string& nonce_data) {
   std::string nonce;
   if (nonce_data.empty()) {
@@ -201,9 +212,16 @@ AuthContext AuthContext::CreateForTest(const std::string& nonce_data) {
   return AuthContext(nonce);
 }
 
-AuthContext::AuthContext(const std::string& nonce) : nonce_(nonce) {}
+AuthContext::AuthContext(const std::string& nonce, bool is_attempt_nonce)
+    : nonce_(nonce),
+      claimed_(is_attempt_nonce ? std::make_shared<std::atomic_flag>()
+                                : nullptr) {}
 
 AuthContext::~AuthContext() {}
+
+bool AuthContext::ClaimAttemptNonce() const {
+  return claimed_ && !claimed_->test_and_set(std::memory_order_relaxed);
+}
 
 Error AuthContext::VerifySenderNonce(const std::string& nonce_response,
                                      bool enforce_nonce_checking) const {
@@ -270,11 +288,23 @@ ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReplyImpl(
     const CRLPolicy& crl_policy,
     TrustStore* cast_trust_store,
     TrustStore* crl_trust_store,
-    const DateTime& verification_time) {
+    const DateTime& verification_time,
+    bool require_strict_authentication) {
+  if (require_strict_authentication &&
+      (challenge_reply.namespace_() != kAuthNamespace ||
+       challenge_reply.continued() || challenge_reply.has_remaining_length() ||
+       challenge_reply.has_payload_utf8())) {
+    return Error::Code::kCastV2InvalidMessage;
+  }
+
   DeviceAuthMessage auth_message;
   Error result = ParseAuthMessage(challenge_reply, &auth_message);
   if (!result.ok()) {
     return result;
+  }
+
+  if (require_strict_authentication && auth_message.has_challenge()) {
+    return Error::Code::kCastV2InvalidMessage;
   }
 
   result = VerifyTLSCertificateValidity(peer_cert,
@@ -286,9 +316,16 @@ ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReplyImpl(
   const AuthResponse& response = auth_message.response();
   const std::string& nonce_response = response.sender_nonce();
 
-  result = auth_context.VerifySenderNonce(nonce_response);
+  result = auth_context.VerifySenderNonce(nonce_response,
+                                         require_strict_authentication);
   if (!result.ok()) {
     return result;
+  }
+
+  if (require_strict_authentication &&
+      response.signature_algorithm() != proto::RSASSA_PKCS1v15) {
+    return Error(Error::Code::kCastV2InvalidMessage,
+                 "Unsupported signature algorithm.");
   }
 
   size_t nonce_response_size = nonce_response.size();
@@ -302,7 +339,8 @@ ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReplyImpl(
 
   return VerifyCredentialsImpl(response, nonce_plus_peer_cert_der.value(),
                                crl_policy, cast_trust_store, crl_trust_store,
-                               verification_time, false);
+                               verification_time,
+                               require_strict_authentication);
 }
 
 ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReply(
@@ -316,7 +354,26 @@ ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReply(
   CRLPolicy policy = CRLPolicy::kCrlOptional;
   return AuthenticateChallengeReplyImpl(challenge_reply, peer_cert,
                                         auth_context, policy, cast_trust_store,
-                                        crl_trust_store, now);
+                                        crl_trust_store, now, false);
+}
+
+ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReplyStrict(
+    const CastMessage& challenge_reply,
+    const ParsedCertificate& peer_cert,
+    const AuthContext& auth_context,
+    TrustStore& cast_trust_store,
+    TrustStore& crl_trust_store) {
+  if (!auth_context.ClaimAttemptNonce()) {
+    return Error(Error::Code::kCastV2SenderNonceMismatch,
+                 "Strict authentication requires an unused per-attempt nonce.");
+  }
+  DateTime now = {};
+  if (!DateTimeFromSeconds(GetWallTimeSinceUnixEpoch().count(), &now)) {
+    return Error::Code::kCertificateValidationError;
+  }
+  return AuthenticateChallengeReplyImpl(
+      challenge_reply, peer_cert, auth_context, CRLPolicy::kCrlRequired,
+      &cast_trust_store, &crl_trust_store, now, true);
 }
 
 ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReplyForTest(
@@ -329,7 +386,7 @@ ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReplyForTest(
     const DateTime& verification_time) {
   return AuthenticateChallengeReplyImpl(
       challenge_reply, peer_cert, auth_context, crl_policy, cast_trust_store,
-      crl_trust_store, verification_time);
+      crl_trust_store, verification_time, false);
 }
 
 // This function does the following

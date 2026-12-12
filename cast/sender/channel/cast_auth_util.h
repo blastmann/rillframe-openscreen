@@ -5,7 +5,9 @@
 #ifndef CAST_SENDER_CHANNEL_CAST_AUTH_UTIL_H_
 #define CAST_SENDER_CHANNEL_CAST_AUTH_UTIL_H_
 
+#include <atomic>
 #include <chrono>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -32,6 +34,9 @@ class AuthContext {
   // The same context must be used in the challenge and reply.
   static AuthContext Create();
 
+  // Creates an independent nonce for one strict authentication attempt.
+  static ErrorOr<AuthContext> CreateFresh();
+
   // Create a context with some seed nonce data for testing.
   static AuthContext CreateForTest(const std::string& nonce_data);
 
@@ -43,10 +48,14 @@ class AuthContext {
   // The nonce challenge.
   const std::string& nonce() const { return nonce_; }
 
+  // Claims a fresh nonce once, including when this context was copied.
+  bool ClaimAttemptNonce() const;
+
  private:
-  explicit AuthContext(const std::string& nonce);
+  explicit AuthContext(const std::string& nonce, bool is_attempt_nonce = false);
 
   const std::string nonce_;
+  const std::shared_ptr<std::atomic_flag> claimed_;
 };
 
 // Authenticates the given `challenge_reply`:
@@ -58,6 +67,18 @@ ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReply(
     const AuthContext& auth_context,
     TrustStore* cast_trust_store,
     TrustStore* crl_trust_store);
+
+// Requires an exact challenge nonce, SHA-256, an RSA PKCS#1 v1.5 signature,
+// and an authenticated non-revoked Cast certificate chain. The signed bytes
+// bind the reply to the certificate from the same established TLS connection.
+// Pass the context created for this attempt using AuthContext::CreateFresh().
+// A verification attempt consumes the context, even when the reply is invalid.
+ErrorOr<CastDeviceCertPolicy> AuthenticateChallengeReplyStrict(
+    const proto::CastMessage& challenge_reply,
+    const ParsedCertificate& peer_cert,
+    const AuthContext& auth_context,
+    TrustStore& cast_trust_store,
+    TrustStore& crl_trust_store);
 
 // Exposed for testing only.
 //

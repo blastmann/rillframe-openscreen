@@ -120,12 +120,17 @@ openscreen_source_set("rillframe_cast_auth_test_objects") {
   testonly = true
   visibility += [ "../..:openscreen_unittests" ]
   public = []
-  sources = [ "channel/cast_auth_util_unittest.cc" ]
+  sources = [
+    "channel/cast_auth_util_unittest.cc",
+    "channel/rillframe_strict_cast_auth_unittest.cc",
+  ]
   deps = [
     ":channel",
     "../common:test_helpers",
+    "../common/certificate/proto:certificate_proto",
     "../common/certificate/proto:certificate_unittest_proto",
     "../../platform:test",
+    "../../util",
     "../../third_party/googletest:gtest",
   ]
 }
