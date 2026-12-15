@@ -1,0 +1,73 @@
+name: Standalone Open Screen Cast verifier
+on:
+  push:
+    branches: [rillframe-verifier-package]
+    paths:
+      - rillframe-dist/**
+      - .github/workflows/rillframe-verifier.yml
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build production Windows verifier
+        shell: pwsh
+        run: |
+          $src = ./rillframe-dist/prepare-windows-cast-verifier.ps1 -Workspace "$env:RUNNER_TEMP/openscreen-win"
+          $bin = Join-Path $env:RUNNER_TEMP 'verifier'
+          ./rillframe-dist/build-windows-cast-verifier.ps1 -OpenScreenCheckout $src -OutDir $bin
+          python rillframe-dist/package.py --platform windows-x64 --source $src --library "$bin/rillframe_cast_auth.dll" --out rillframe-cast-auth-windows-x64.zip
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rillframe-cast-auth-windows-x64
+          path: rillframe-cast-auth-windows-x64.zip
+          if-no-files-found: error
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build production Linux verifier
+        shell: bash
+        run: |
+          work="$RUNNER_TEMP/openscreen-linux"
+          bin="$RUNNER_TEMP/verifier"
+          bash rillframe-dist/prepare-linux-cast-verifier.sh "$work"
+          export PATH="$work/gn-ninja:$work/depot_tools:$PATH"
+          bash rillframe-dist/stage-linux-cast-verifier.sh "$work/openscreen" --directory "$bin"
+          python3 rillframe-dist/package.py --platform linux-x64 --source "$work/openscreen" --library "$bin/librillframe_cast_auth.so" --out rillframe-cast-auth-linux-x64.zip
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rillframe-cast-auth-linux-x64
+          path: rillframe-cast-auth-linux-x64.zip
+          if-no-files-found: error
+
+  release:
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: cast-auth-v1-r1
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: rillframe-cast-auth-*
+          path: dist
+          merge-multiple: true
+      - name: Verify hosted packages and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 rillframe-dist/release.py dist
