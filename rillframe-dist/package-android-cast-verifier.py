@@ -21,6 +21,14 @@ FUNCTIONS = {
 }
 SYSTEM = {"libc.so", "libdl.so", "libm.so", "liblog.so"}
 LIBRARY = "librillframe_cast_auth.so"
+OPENSCREEN_TREE = "82edb658485c3714cc4bbbc26ff7df48c0a8a876"
+LICENSES = {
+    "Open-Screen.txt": "LICENSE",
+    "Abseil.txt": "third_party/abseil/src/LICENSE",
+    "BoringSSL.txt": "third_party/boringssl/src/LICENSE",
+    "Protobuf.txt": "third_party/protobuf/LICENSE",
+    "utf8-range.txt": "third_party/protobuf/third_party/utf8_range/LICENSE",
+}
 
 
 def verify_elf(info: str, abi: str) -> dict:
@@ -56,10 +64,10 @@ def main() -> None:
         parser.add_argument(f"--{name}", required=True, type=Path)
     opts = parser.parse_args()
     lock = json.loads(Path(__file__).with_name("openscreen.lock.json").read_text(encoding="utf-8"))
-    revision = subprocess.check_output(
-        ["git", "-C", str(opts.source), "rev-parse", "HEAD"], text=True,
-    ).strip()
-    if revision != lock["linux"]:
+    revision, tree = subprocess.check_output(
+        ["git", "-C", str(opts.source), "rev-parse", "HEAD", "HEAD^{tree}"], text=True,
+    ).splitlines()
+    if (revision, tree) != (lock["linux"], OPENSCREEN_TREE):
         raise ValueError("Wrong independent Open Screen source")
     subprocess.run(["git", "-C", str(opts.source), "diff", "--quiet", "HEAD", "--"], check=True)
     if not re.search(r"^Pkg\.Revision\s*=\s*30\.0\.16248370\s*$",
@@ -83,10 +91,18 @@ def main() -> None:
             "sha256": hashlib.sha256(payload[name]).hexdigest(),
             "size": len(payload[name]),
         }
+    for license_name, relative in LICENSES.items():
+        path = opts.source / relative
+        if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 1024**2:
+            raise ValueError(f"Missing or invalid license {license_name}")
+        key = f"licenses/{license_name}"
+        payload[key] = path.read_bytes()
+        files[key] = {"sha256": hashlib.sha256(payload[key]).hexdigest(), "size": len(payload[key])}
     manifest = {
-        "format": 1, "platform": "android", "abiVersion": 1, "androidApi": 28,
-        "ndkVersion": "30.0.16248370", "sourceRevision": revision, "files": files,
+        "format": 1, "platform": "android", "abi": 1, "androidApi": 28,
+        "ndkVersion": "30.0.16248370", "openScreenRevision": revision, "openScreenTree": tree, "files": files,
         "githubActions": {
+            "hosted": os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("RUNNER_ENVIRONMENT") == "github-hosted",
             "repository": os.getenv("GITHUB_REPOSITORY"),
             "runId": os.getenv("GITHUB_RUN_ID"),
             "runAttempt": os.getenv("GITHUB_RUN_ATTEMPT"),
@@ -98,7 +114,7 @@ def main() -> None:
         archive.writestr("manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
         for name, data in payload.items():
             archive.writestr(name, data)
-    print(f"Verified {len(files)} Android Cast libraries in {opts.out}")
+    print(f"Verified {len(ABIS)} Android Cast libraries and {len(LICENSES)} notices in {opts.out}")
 
 
 if __name__ == "__main__":
