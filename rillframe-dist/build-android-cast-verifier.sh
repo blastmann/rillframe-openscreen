@@ -28,5 +28,8 @@ for abi in arm64-v8a armeabi-v7a x86_64; do
     -DCMAKE_BUILD_TYPE=Release -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
     -DOPENSCREEN_CHECKOUT="$src" -DRILLFRAME_HOST_PROTOC="$protoc"
   cmake --build "$out/obj/$abi" --target rillframe_cast_auth --parallel 3
-  install -m 0644 -D "$out/obj/$abi/librillframe_cast_auth.so" "$out/lib/$abi/librillframe_cast_auth.so"
+  # Keep the linker output for diagnostics; publish only the NDK-stripped library.
+  lib="$out/lib/$abi/librillframe_cast_auth.so"
+  install -m 0644 -D "$out/obj/$abi/librillframe_cast_auth.so" "$lib"
+  "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$lib"
 done

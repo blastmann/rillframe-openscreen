@@ -109,12 +109,20 @@ def main() -> None:
             "recipeRevision": os.getenv("GITHUB_SHA"),
         },
     }
+    manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    unpacked_bytes = len(manifest_bytes) + sum(map(len, payload.values()))
+    if unpacked_bytes > 64 * 1024 * 1024:
+        raise ValueError(f"Android Cast payload exceeds 64 MiB after stripping: {unpacked_bytes} bytes")
     opts.out.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(opts.out, "x", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        archive.writestr("manifest.json", manifest_bytes)
         for name, data in payload.items():
             archive.writestr(name, data)
-    print(f"Verified {len(ABIS)} Android Cast libraries and {len(LICENSES)} notices in {opts.out}")
+    archive_bytes = opts.out.stat().st_size
+    if archive_bytes > 64 * 1024 * 1024:
+        raise ValueError(f"Android Cast archive exceeds 64 MiB: {archive_bytes} bytes")
+    print(f"Verified {len(ABIS)} Android Cast libraries and {len(LICENSES)} notices in {opts.out} "
+          f"({unpacked_bytes} unpacked bytes, {archive_bytes} archive bytes)")
 
 
 if __name__ == "__main__":
