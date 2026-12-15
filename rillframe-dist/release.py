@@ -12,6 +12,9 @@ from package import LICENSES, PINS
 
 REPO = "blastmann/rillframe-openscreen"
 TAG = "cast-auth-v1-r1"
+BUILD = "49434607860"
+RECIPE = "fc1dc5c9b7ffceb3b83d23100466f18b9d6116eb"
+DRAFT = "482526601"
 
 
 def gh(*args):
@@ -35,8 +38,8 @@ def inspect(path, platform):
         proof = json.loads(archive.read("manifest.json"))
         require((proof["format"], proof["platform"], proof["abi"], proof["openScreenRevision"], proof["openScreenTree"])
                 == (1, platform, 1, commit, tree), "Wrong package identity")
-        expected = {"repository": REPO, "runId": os.environ["GITHUB_RUN_ID"],
-                    "runAttempt": os.environ["GITHUB_RUN_ATTEMPT"], "recipeRevision": os.environ["GITHUB_SHA"],
+        expected = {"repository": REPO, "runId": BUILD,
+                    "runAttempt": "1", "recipeRevision": RECIPE,
                     "hosted": True}
         require(proof["githubActions"] == expected, "Wrong package provenance")
         require(set(proof["files"]) == names, "Wrong manifest paths")
@@ -55,24 +58,20 @@ def inspect(path, platform):
 
 
 def publish(root):
-    recipe = os.environ["GITHUB_SHA"]
+    recipe = RECIPE
     require(os.environ.get("GITHUB_REPOSITORY") == REPO and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-            and os.environ.get("GITHUB_REF") == "refs/heads/rillframe-verifier-package", "Unexpected release environment")
+            and os.environ.get("GITHUB_REF") == "refs/heads/rillframe-verifier-release", "Unexpected release environment")
     paths = {p: root / f"rillframe-cast-auth-{p}.zip" for p in PINS}
     hashes = {path.name: inspect(path, p) for p, path in paths.items()}
-    run_url = f"https://github.com/{REPO}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-    # Reuse only an identical release from the same recipe; never overwrite a published asset.
-    rows = json.loads(gh("api", "--paginate", "--slurp", f"repos/{REPO}/releases?per_page=100"))
-    matches = [row for page in rows for row in page if row["tag_name"] == TAG]
-    require(len(matches) <= 1, "Duplicate release tag")
-    if not matches:
-        gh("release", "create", TAG, "--repo", REPO, "--target", recipe, "--draft",
-           "--title", "Rillframe Cast verifier v1 (r1)", "--notes",
-           f"Standalone Windows and Linux x64 Cast verifier (ABI 1). Built on GitHub-hosted runners: {run_url}.")
-        rows = json.loads(gh("api", "--paginate", "--slurp", f"repos/{REPO}/releases?per_page=100"))
-        matches = [row for page in rows for row in page if row["tag_name"] == TAG]
-    require(len(matches) == 1 and matches[0]["target_commitish"] == recipe, "Release target does not match this recipe")
-    release = matches[0]
+    build = json.loads(gh("api", f"repos/{REPO}/actions/runs/{BUILD}"))
+    require((build["head_sha"], build["run_attempt"], build["workflow_id"], build["head_branch"])
+            == (RECIPE, 1, 454433018, "rillframe-verifier-package"), "Unexpected hosted build run")
+    jobs = json.loads(gh("api", f"repos/{REPO}/actions/runs/{BUILD}/attempts/1/jobs"))
+    require({row["name"]: row["conclusion"] for row in jobs["jobs"]}.items()
+            >= {"linux": "success", "windows": "success"}.items(), "Hosted build jobs must succeed")
+    route = f"repos/{REPO}/releases/{DRAFT}"
+    release = json.loads(gh("api", route))
+    require(release["tag_name"] == TAG and release["target_commitish"] == recipe, "Unexpected draft release")
     existing = {asset["name"]: asset["digest"] for asset in release["assets"]}
     require(all(hashes.get(name) == digest for name, digest in existing.items()), "Existing release asset differs")
     if release["draft"]:

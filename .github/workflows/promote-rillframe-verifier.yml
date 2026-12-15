@@ -1,0 +1,30 @@
+name: Promote verified Cast verifier packages
+on:
+  push:
+    branches: [rillframe-verifier-release]
+    paths: [.github/workflows/promote-rillframe-verifier.yml, rillframe-dist/release.py]
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: cast-auth-v1-r1
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: rillframe-cast-auth-*
+          path: dist
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          run-id: '49434607860'
+      - name: Verify both original hosted packages and publish the existing draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 rillframe-dist/release.py dist
