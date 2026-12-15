@@ -1,0 +1,46 @@
+name: Standalone Android Open Screen Cast verifier
+on:
+  push:
+    branches: [rillframe-verifier-android]
+    paths:
+      - rillframe-dist/android-cast-native/**
+      - rillframe-dist/build-android-cast-verifier.sh
+      - rillframe-dist/package-android-cast-verifier.py
+      - rillframe-dist/test-android-cast-verifier.py
+      - rillframe-dist/prepare-linux-cast-verifier.sh
+      - rillframe-dist/openscreen.lock.json
+      - .github/workflows/rillframe-verifier-android.yml
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check Android verifier packaging policy
+        run: python3 -B rillframe-dist/test-android-cast-verifier.py -v
+      - name: Build the pinned Android verifier libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          workspace="$RUNNER_TEMP/openscreen-android"
+          ndk_version=30.0.16248370
+          ndk="${ANDROID_HOME:?}/ndk/$ndk_version"
+          if [[ ! -f "$ndk/source.properties" ]]; then
+            "$(command -v sdkmanager)" "ndk;$ndk_version"
+          fi
+          bash rillframe-dist/prepare-linux-cast-verifier.sh "$workspace"
+          export PATH="$workspace/gn-ninja:$workspace/depot_tools:$PATH"
+          out="$RUNNER_TEMP/openscreen-android-verifier-out"
+          bash rillframe-dist/build-android-cast-verifier.sh "$workspace/openscreen" "$ndk" "$out"
+          python3 rillframe-dist/package-android-cast-verifier.py \
+            --build "$out" --source "$workspace/openscreen" --ndk "$ndk" \
+            --out rillframe-cast-auth-android.zip
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rillframe-cast-auth-android
+          path: rillframe-cast-auth-android.zip
+          if-no-files-found: error
