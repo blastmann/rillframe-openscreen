@@ -48,6 +48,11 @@ pin_checkout() {
 pin_checkout "$openscreen" https://github.com/blastmann/rillframe-openscreen.git "$openscreen_revision"
 pin_checkout "$depot_tools" https://chromium.googlesource.com/chromium/tools/depot_tools.git "$depot_revision"
 
+# gclient expects an origin even when the root is managed and pinned here.
+if ! git -C "$openscreen" remote get-url origin >/dev/null 2>&1; then
+    git -C "$openscreen" remote add origin https://github.com/blastmann/rillframe-openscreen.git
+fi
+
 if [[ ! -f "$workspace/.gclient" ]]; then
     cat > "$workspace/.gclient" <<'GCLIENT'
 solutions = [
