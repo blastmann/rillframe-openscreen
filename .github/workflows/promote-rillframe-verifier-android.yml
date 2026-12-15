@@ -29,7 +29,7 @@ jobs:
         run: |
           set -euo pipefail
           for i in $(seq 1 270); do
-            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/49454144344" --jq '.status + ":" + (.conclusion // "")')
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/49456673655" --jq '.status + ":" + (.conclusion // "")')
             case "$state" in
               completed:success) exit 0 ;;
               completed:*) echo "Dedicated build did not succeed: $state"; exit 1 ;;
@@ -43,7 +43,7 @@ jobs:
           name: rillframe-cast-auth-android
           path: dist
           repository: blastmann/rillframe-openscreen
-          run-id: 49454144344
+          run-id: 49456673655
           github-token: ${{ github.token }}
       - name: Validate and promote the unchanged hosted ZIP
         env:
