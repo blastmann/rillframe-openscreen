@@ -1,0 +1,51 @@
+name: Promote a verified Android Cast verifier
+on:
+  push:
+    branches: [rillframe-verifier-android-release]
+    paths:
+      - rillframe-dist/release-android-cast-verifier.py
+      - .github/workflows/promote-rillframe-verifier-android.yml
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: release-cast-auth-android-v1-r1
+  cancel-in-progress: false
+jobs:
+  promote:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Wait for the exact Android package build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 270); do
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/49454144344" --jq '.status + ":" + (.conclusion // "")')
+            case "$state" in
+              completed:success) exit 0 ;;
+              completed:*) echo "Dedicated build did not succeed: $state"; exit 1 ;;
+            esac
+            sleep 15
+          done
+          echo 'Timed out waiting for the pinned Android build' >&2
+          exit 1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: rillframe-cast-auth-android
+          path: dist
+          repository: blastmann/rillframe-openscreen
+          run-id: 49454144344
+          github-token: ${{ github.token }}
+      - name: Validate and promote the unchanged hosted ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 rillframe-dist/release-android-cast-verifier.py dist/rillframe-cast-auth-android.zip
