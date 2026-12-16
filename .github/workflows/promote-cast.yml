@@ -1,0 +1,59 @@
+name: Promote versioned Cast verifier
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        type: choice
+        options: [desktop, android]
+        required: true
+      revision:
+        description: Positive release revision of ABI 1 (for example 2)
+        type: string
+        required: true
+      run_id:
+        description: Successful standalone verifier Actions build run ID
+        type: string
+        required: true
+      publish:
+        description: Create and publish a new release (unchecked verifies only)
+        type: boolean
+        default: false
+permissions: {}
+concurrency:
+  group: cast-release-${{ inputs.channel }}-${{ inputs.revision }}
+  cancel-in-progress: false
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/main' && !inputs.publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ inputs.channel }}
+          REVISION: ${{ inputs.revision }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: python3 -B release-tools/release-cast.py --channel "$CHANNEL" --revision "$REVISION" --run-id "$RUN_ID"
+  publish:
+    if: github.ref == 'refs/heads/main' && inputs.publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ inputs.channel }}
+          REVISION: ${{ inputs.revision }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: python3 -B release-tools/release-cast.py --channel "$CHANNEL" --revision "$REVISION" --run-id "$RUN_ID" --publish

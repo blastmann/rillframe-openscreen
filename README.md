@@ -11,6 +11,14 @@ The main branch adds this guide and any archived material to `windows`. For exac
 | linux | `1d60650641c35cd5f888f928bad24a21d1a314a7` |
 | windows | `a525e37ae61db87919ae109d6593334d2b67c523` |
 
+## Versioned standalone Cast verifier releases (ABI 1)
+
+1. Produce a successful independent Actions run on the matching producer branch. The desktop producer on `rillframe-verifier-package` must complete the Windows x64 and Linux x64 build jobs with its historical automatic r1 release job removed. The Android producer on `rillframe-verifier-android` tests and builds all three Android ABIs.
+2. From `main`, dispatch **Promote versioned Cast verifier** with `desktop` or `android`, a successful producer run ID and a new release revision (for example `2`). Leave **publish** unchecked for a validation-only run. The producer source revision/tree and ABI are deliberately pinned; updating them requires review of the producer and promotion checks together.
+3. After reviewing the archive, rerun with the same inputs and **publish** checked. The workflow promotes the original inner ZIPs unchanged. It first creates and checks a new tag pinned to the verified build commit, then verifies the assets on a new draft before publishing it. It never changes tags or releases from the old r1 workflow. If verification stops after creating a draft, inspect it manually; the workflow does not resume or overwrite existing drafts or move tags.
+
+Desktop tags are `cast-auth-v1-rN` with `rillframe-cast-auth-windows-x64.zip` and `rillframe-cast-auth-linux-x64.zip`. Android tags are `cast-auth-android-v1-rN` with `rillframe-cast-auth-android.zip`. Each new release includes `SHA256SUMS`; pin the exact tag, asset and digest in consumers. These packages contain the standalone verifier only, not the client or full Open Screen SDK. The original r1 publication branches are historical and are not part of this routine release flow.
+
 ---
 
 # Open Screen Library
