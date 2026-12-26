@@ -1,0 +1,47 @@
+name: Verify existing Android Cast ABI 1 r1 release
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: verify-existing-android-cast-r1
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'blastmann/rillframe-openscreen' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/proof/android-cast-r1')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Static negative and positive tests
+        run: python3 -B -m unittest discover -s release-tools -p test_verify_android_release.py -v
+      - name: Use exact original producer NDK revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          ndk_version=30.0.16248370
+          ndk="${ANDROID_HOME:?}/ndk/$ndk_version"
+          if [[ ! -f "$ndk/source.properties" ]]; then
+            "$(command -v sdkmanager)" "ndk;$ndk_version"
+          fi
+          test -f "$ndk/source.properties"
+          test -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+      - name: Verify fixed published bytes only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -B release-tools/verify-android-release.py \
+            --ndk "${ANDROID_HOME:?}/ndk/30.0.16248370" \
+            --output "$RUNNER_TEMP/cast-r1-static-proof"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: android-cast-r1-static-proof
+          path: ${{ runner.temp }}/cast-r1-static-proof
+          if-no-files-found: error
+          retention-days: 3
